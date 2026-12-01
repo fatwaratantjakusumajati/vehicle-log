@@ -112,7 +112,7 @@ UNSURE = "Tidak Dapat Dipastikan"
 # [TINGKAT-A] truk boks tertutup yang dikerjakan manusia: ada aktivitas di stage, ARAH tidak ditebak.
 # Teks di web dibuat sama dengan hasil "tidak pasti" yang biasa. Pembedanya ada di source="stage_orang" dan alasan di log/payload.
 # Bila ingin teks sendiri: JANGAN mengandung kata "loading" / "bongkar" / "muatan" (classifyAktivitas akan salah menganggapnya Loading/Unloading).
-STAGE_ACT = UNSURE
+STAGE_ACT = os.environ.get("CAM1_STAGE_ACT_LABEL", "Aktivitas di Stage (Arah Tidak Diketahui)")
 
 Det = namedtuple("Det", "x1 y1 x2 y2 conf cls")
 
@@ -196,6 +196,9 @@ class Cfg:
         self.open_guard_ratio = e("CAM1_OPEN_GUARD_RATIO", 0.6)     # kandidat dianggap pecahan bila luasnya < ratio x luas kotak sesi
         self.open_guard_expand = e("CAM1_OPEN_GUARD_EXPAND", 1.5)   # pusat kandidat harus di dalam kotak sesi yang diperbesar sekian x
         self.green_big_pct = e("CAM1_GREEN_BIG_PCT", 0.0)       # [FK-HIJAU] 0 = mati. Kotak 'truk' yang >= persen ini hijau-tosca = forklift hijau (disarankan uji 3.0)
+        # [FIX-KONTAINER-ORANYE-SESI] truk dengan kontainer/boks ORANYE (kendaraan besar, conf YOLO tinggi) tidak boleh dihitung "oranye = forklift"
+        # pada aturan sesi (sess_orange_frac) dan pemilihan foto -> dulu MASUK ditahan selamanya & tidak terkirim ke n8n. 0 = perilaku lama.
+        self.orange_truck_exempt = e("CAM1_ORANGE_TRUCK_EXEMPT", 1, int)
         self.sess_orange_frac = e("CAM1_SESS_ORANGE_FRAC", 0.5)   # sesi yang >= pecahan ini pembaruannya beroranye besar = forklift, MASUK ditahan. 0 = mati
         self.track_conf = e("CAM1_TRACK_CONF", 0.30)       # deteksi selemah ini boleh MELANJUTKAN sesi (bukan membuka)
         self.max_sessions = e("CAM1_MAX_SESSIONS", 3, int)
@@ -229,8 +232,10 @@ class Cfg:
         self.park_total = e("CAM1_PARK_TOTAL", 0.0, float)
         self.park_min_run = e("CAM1_PARK_MIN_RUN", 6.0, float)
         self.park_confirm = e("CAM1_PARK_CONFIRM", 6.0, float)       # kendaraan sejati harus pernah parkir diam berturut-turut >= ini (dtk) sebelum MASUK diumumkan; 0 = mati
+        self.park_confirm_pickup = e("CAM1_PARK_CONFIRM_PICKUP", 3.0, float)  # reduced for pickups
         self.fk_ovl_max = e("CAM1_FK_OVL_MAX", 0.6, float)           # bila > pecahan ini dari pembaruan sesi kotaknya >= 60% tertutup kotak forklift, sesi dianggap forklift/bukan kendaraan
         self.announce_min_samples = e("CAM1_ANNOUNCE_MIN_SAMPLES", 4, int)   # MASUK baru diumumkan setelah >= sekian sampel bak valid (forklift+pengemudi parkir hampir tak punya sampel). 0 = mati
+        self.announce_min_samples_pickup = e("CAM1_ANNOUNCE_MIN_SAMPLES_PICKUP", 2, int)  # reduced for pickups
         self.announce_wait = e("CAM1_ANNOUNCE_WAIT", 90.0, float)           # ...kecuali kendaraan sudah terlihat selama ini (dtk): jangan sampai kendaraan sungguhan yang bak-nya lama tertutup tak pernah tercatat
         self.fk_ovl_min_n = e("CAM1_FK_OVL_MIN_N", 10, int)          # minimal pembaruan sebelum aturan di atas berlaku
         # [FK-OVL-VETO] hitung juga forklift yang dibuang gerbang FK-HANTU (conf >= fk_veto_conf, ingatan fk_veto_mem dtk) dan forklift yang baru lewat
@@ -272,9 +277,12 @@ class Cfg:
         # [TINGKAT-A] truk parkir + orang berada di poligon 'stage' >= stage_act_min detik -> status STAGE_ACT + perlu_review.
         # Hanya dipakai bila hasil lain "Tidak Dapat Dipastikan". 0 = mati. Butuh poligon 'stage' di cam1_zones.json.
         self.stage_act_min = e("CAM1_STAGE_ACT_MIN", 8.0)
+        self.stage_act_min_pickup = e("CAM1_STAGE_ACT_MIN_PICKUP", 4.0)
         self.stage_act_conf = e("CAM1_STAGE_ACT_CONF", 0.30)     # conf minimal YOLO untuk orang yang dihitung
         self.stage_act_down = e("CAM1_STAGE_ACT_DOWNGRADE", 1)   # 1 = tebakan arah berkeyakinan rendah (PERLU REVIEW) tanpa forklift ikut diganti STAGE_ACT
         self.stage_act_near = e("CAM1_STAGE_ACT_NEAR", 0.35)     # orang harus di dalam kotak truk diperluas sekian (pecahan ukuran)
+        # New config: confidence threshold below which weak guesses are downgraded to STAGE_ACT
+        self.stage_act_min_conf = e("CAM1_STAGE_ACT_MIN_CONF", 0.35)
         self.fk_det_expand = e("CAM1_FK_DET_EXPAND", 0.05)   # perluas sedikit kotak model (garpu/operator di tepi)
 
         # sesi
@@ -335,6 +343,21 @@ class Cfg:
         self.fragment_contain = e("CAM1_FRAGMENT_CONTAIN", 0.60)   # kandidat baru yang berada >= segini di dalam sesi terbuka = fragmen, bukan kendaraan baru
         self.drop_noevidence = e("CAM1_DROP_NOEVIDENCE", 1, int)   # 1 = sesi tanpa satu pun sampel bak & tanpa skor forklift tidak dikirim SIKLUS_SELESAI
         self.force_decision = e("CAM1_FORCE_DECISION", 0, int)      # 1 = sesi yang sudah MASUK SELALU berhasil Loading/Unloading (tebakan terbaik + perlu_review), tidak pernah "Tidak Dapat Dipastikan"
+        # [FIX-TAHAN-TUTUP] SIKLUS_SELESAI dari sesi yang ditutup karena "tidak_terlihat_lagi" ditahan sekian dtk; bila kendaraan muncul lagi
+        # di tempat yang sama (di dalam / hampir sama dengan kotak lama) sesi DIBUKA ULANG dan penutup dibatalkan. 0 = mati (kirim langsung seperti dulu).
+        self.close_hold = e("CAM1_CLOSE_HOLD", 300, float)
+        self.revive_inside = e("CAM1_REVIVE_INSIDE", 0.80, float)   # porsi kotak baru yang berada di dalam kotak lama
+        self.revive_ratio = e("CAM1_REVIVE_RATIO", 0.25, float)     # luas kotak baru / kotak lama minimal (maks = 1/ratio dibatasi 2.0)
+        # [FIX-SAMA-TEMPAT] sesi terkonfirmasi yang hilang sebentar lalu terlihat lagi di tempat yang sama disambung tanpa syarat tampilan
+        # (pintu kontainer dibuka/orang lewat mengubah tampilan); kotak kecil di dalam kotak sesi yang sudah >frag_unseen dtk tak terlihat
+        # tidak lagi diabaikan sebagai fragmen. same_spot_window=0 / frag_unseen=0 = mati.
+        self.same_spot_window = e("CAM1_SAME_SPOT_WINDOW", 600, float)
+        self.same_spot_iou = e("CAM1_SAME_SPOT_IOU", 0.35, float)
+        self.frag_unseen = e("CAM1_FRAG_UNSEEN", 8, float)
+        self.cls_vote = e("CAM1_CLASS_VOTE", 1, int)                # 1 = jenis_kendaraan dari suara kelas selama sesi (0 = kelas deteksi terakhir seperti dulu)
+        # [FIX-BUKTI-SETELAH-HILANG] bukti arah (orang/forklift/sampel bak) yang terjadi lebih dari sekian dtk SETELAH kendaraan terakhir terlihat
+        # bukan bukti kendaraan itu (mis. sesi tertahan PRESENSI 1 jam di tempat kosong, lalu pekerja lewat dihitung "Unloading"). 0 = mati.
+        self.evidence_after = e("CAM1_EVIDENCE_AFTER_SEEN", 600, float)
         self.manual_min = e("CAM1_MANUAL_MIN", 20, int)
         self.manual_default = os.environ.get("CAM1_MANUAL_DEFAULT", "Unloading").strip().capitalize()
         self.force_default = os.environ.get("CAM1_FORCE_DEFAULT", "Loading").strip().capitalize()   # pilihan terakhir bila tak ada bukti apa pun (default: lokasi "Loading Kiri")
@@ -947,6 +970,7 @@ def person_direction(tracks, cfg, camera_axis=None):
     stage_L = stage_U = 0
     stage_drop_u = 0
     detail = []
+    vote_scores = []      # [STAGE-DROP] skor numerik tiap vote (hindari mengurai ulang string detail)
 
     for ti, tr in enumerate(tracks or []):
         obs, dist, stg = tr.get("obs") or [], tr.get("dist") or [], tr.get("stg") or []
@@ -956,6 +980,13 @@ def person_direction(tracks, cfg, camera_axis=None):
 
         # 1. Cari momen membawa: baik run stabil (_pc_runs) MAUPUN puncak tunggal kuat (p >= 0.55)
         runs = _pc_runs(obs, cfg.pc_hi, cfg.pc_lo, cfg.pc_min_run)
+        # [STAGE-DROP] Aksi menaruh di stage: transisi bawa->kosong yang titik kosongnya berada di stage.
+        # Sinyal Unloading lemah (orang benar-benar meletakkan barang di stage), dipakai sbg fallback.
+        for j in range(len(runs) - 1):
+            if runs[j][0] and not runs[j + 1][0]:
+                i_drop = runs[j + 1][1]
+                if 0 <= i_drop < len(stg) and stg[i_drop]:
+                    stage_drop_u += 1
         if not runs:
             for idx, (t_val, p_val) in enumerate(obs):
                 if p_val >= 0.55:
@@ -1008,9 +1039,11 @@ def person_direction(tracks, cfg, camera_axis=None):
             med_score = float(median(track_deltas))
             if med_score <= -1.0:
                 L += 1
+                vote_scores.append(med_score)
                 detail.append(f"orang{ti}: VOTE Loading (skor {med_score:+.2f})")
             elif med_score >= 1.0:
                 U += 1
+                vote_scores.append(med_score)
                 detail.append(f"orang{ti}: VOTE Unloading (skor {med_score:+.2f})")
 
     # [FALLBACK-LINTASAN-BOKS] Jika model carry memberi skor 0 (barang kecil/tertutup badan),
@@ -1062,10 +1095,12 @@ def person_direction(tracks, cfg, camera_axis=None):
                 if med_fb <= -1.0:
                     L += 1
                     used_fallback = True
+                    vote_scores.append(med_fb)
                     detail.append(f"orang{ti}: FALLBACK-VOTE Loading (skor {med_fb:+.2f})")
                 elif med_fb >= 1.0:
                     U += 1
                     used_fallback = True
+                    vote_scores.append(med_fb)
                     detail.append(f"orang{ti}: FALLBACK-VOTE Unloading (skor {med_fb:+.2f})")
 
     reason_prefix = "lintasan pekerja (tanpa deteksi carry)" if used_fallback else "orang membawa barang"
@@ -1079,7 +1114,7 @@ def person_direction(tracks, cfg, camera_axis=None):
         return res
 
     agree = abs(L - U) / n
-    strong_single = (n == 1 and any(abs(float(x.split("skor ")[1].rstrip(")"))) >= 2.5 for x in detail if "VOTE" in x))
+    strong_single = (n == 1 and any(abs(s) >= 2.5 for s in vote_scores))
     if n < cfg.pc_min_votes and not strong_single:
         res["reason"] += f" (butuh min {cfg.pc_min_votes} suara)"
         return res
@@ -1838,7 +1873,7 @@ class Session:
         self.bbox = bbox
         self.bbox_in = bbox                 # acuan lokasi saat sesi pertama kali dibuka (untuk deduplikasi aktif)
         self.conf = 0.0
-        self.cls = 7
+        self.cls = None
         self.moving_hist = deque()          # (t, cx, cy, size)
         self.parked = False
         self.parked_since = None
@@ -1895,6 +1930,8 @@ class Session:
         self.skip = {}                      # diagnostik: berapa frame sampel muatan dilewati, per alasan
         self.tl = []                        # [PATCH-4] garis waktu ringkas untuk log TIMELINE
         self.tl_t = -1e9
+        self.is_box_body = False            # [TINGKAT-A] flag dari aw.py: bodi boks tertutup -> isi tidak terlihat
+        self.is_pickup = False              # [TINGKAT-A] flag: cls=car tapi bak terbaca sebagai pickup
 
     def bump(self, why):
         self.skip[why] = self.skip.get(why, 0) + 1
@@ -1927,6 +1964,7 @@ class Cam1Monitor:
         self.pending = []                   # klaster kandidat sebelum sesi dibuka
         self.seq = 0
         self.stats = dict(masuk=0, selesai=0, dibuang=0)
+        self.held = []                      # [FIX-TAHAN-TUTUP] [(sesi, payload, t_kirim, t_out)] SIKLUS_SELESAI yang ditahan
         self.last_fk = []                   # kotak forklift frame terakhir (overlay)
         self.rej = {}                       # diagnostik: alasan kendaraan (car/truck) tidak jadi kandidat/sesi -> [jumlah, contoh]
         self._fk_mem = []                   # [PATCH-1] [(waktu, kotak forklift)] beberapa detik terakhir
@@ -2009,15 +2047,24 @@ class Cam1Monitor:
                for s_ in self.sessions for r in ([s_.bbox] + ([s_.last_parked_bbox] if s_.last_parked_bbox else []))):
             return "ok"
         # cadangan (forklift terlalu kecil/pudar untuk blob): kotak kecil + oranye
-        o = orange_pct(crop_vehicle(frame, d))
-        if ratio < c.forklift_max_area and o >= c.orange_min_pct:
-            return "forklift"
-        # forklift besar (dekat kamera): oranye dominan di kotak, ukuran tidak dibatasi
-        if c.orange_big_pct > 0 and o >= c.orange_big_pct:
-            on_session = any(
-                max(iou(d, r), inter_area(d, r) / max(1.0, min(area(d), area(r)))) >= 0.5
-                for s_ in self.sessions for r in ([s_.bbox] + ([s_.last_parked_bbox] if s_.last_parked_bbox else [])))
-            return "merged" if on_session else "forklift"
+       # [FIX-KONTAINER-ORANYE] Truk/kontainer oranye di kejauhan (r ~0.04-0.06) atau dekat kamera punya banyak piksel oranye,
+        # tetapi bentuknya memanjang / conf YOLO-nya tinggi sebagai 'truck' dan TIDAK terdeteksi oleh model forklift (fks).
+        bw_d = max(1.0, d.x2 - d.x1)
+        bh_d = max(1.0, d.y2 - d.y1)
+        aspect_d = bw_d / bh_d
+        is_likely_truck = (int(d.cls) == 7 and float(d.conf) >= 0.65 and (ratio >= 0.035 or aspect_d >= 1.45))
+
+        if not is_likely_truck:
+            # cadangan (forklift terlalu kecil/pudar untuk blob): kotak kecil + oranye
+            o = orange_pct(crop_vehicle(frame, d))
+            if ratio < c.forklift_max_area and o >= c.orange_min_pct:
+                return "forklift"
+            # forklift besar (dekat kamera): oranye dominan di kotak, ukuran tidak dibatasi
+            if c.orange_big_pct > 0 and o >= c.orange_big_pct:
+                on_session = any(
+                    max(iou(d, r), inter_area(d, r) / max(1.0, min(area(d), area(r)))) >= 0.5
+                    for s_ in self.sessions for r in ([s_.bbox] + ([s_.last_parked_bbox] if s_.last_parked_bbox else [])))
+                return "merged" if on_session else "forklift"
         # [FK-HIJAU] forklift hijau-tosca (sewaan): sama seperti aturan oranye besar, tapi untuk warna hijau
         if c.green_big_pct > 0:
             _g = green_pct(crop_vehicle(frame, d))
@@ -2172,11 +2219,13 @@ class Cam1Monitor:
             s.last_parked_bbox = bbox
 
     # ---- pencocokan sesi <-> kandidat ----------------------------------------------------
-    def _fragment_of(self, s, cd):
+    def _fragment_of(self, s, cd, now=None):
         """[FIX-FRAGMEN] (rasio_luas, porsi_di_dalam) bila kandidat adalah kotak kecil di dalam truk yang sedang parkir & terkonfirmasi, selain itu None."""
         c = self.cfg
         if c.frag_ratio <= 0 or cd["merged"] or not s.parked or not self._confirmed(s):
             return None
+        if now is not None and c.frag_unseen > 0 and now - s.t_last > c.frag_unseen:
+            return None          # [FIX-SAMA-TEMPAT] sesi sudah tak terlihat: kotak kecil ini bukan pecahan dari kotak yang sedang terlihat
         d = cd["det"]
         a = max(1.0, area(d))
         need = c.fragment_contain if c.fragment_contain > 0 else 0.60
@@ -2191,7 +2240,7 @@ class Cam1Monitor:
 
     def _match_score(self, s, cd, now, frame):
         c, d = self.cfg, cd["det"]
-        _fr = self._fragment_of(s, cd)
+        _fr = self._fragment_of(s, cd, now)
         if _fr is not None:
             s.frag_n += 1
             if s.frag_n in (1, 50) or s.frag_n % 500 == 0:
@@ -2222,6 +2271,12 @@ class Cam1Monitor:
         # setelah jeda: harus di tempat yang sama DAN tampilannya mirip, kalau tidak = kendaraan lain
         if best_iou < 0.30:
             return None
+        if s.announced and not cd["merged"] and c.same_spot_window > 0 and gap <= c.same_spot_window and best_iou >= c.same_spot_iou:
+            s.same_spot_n = getattr(s, "same_spot_n", 0) + 1
+            if s.same_spot_n in (1, 20) or s.same_spot_n % 200 == 0:
+                log.info("SAMA-TEMPAT %s | terlihat lagi di tempat yang sama setelah %.0f dtk (IoU %.2f >= %.2f, luas %.0f%% kotak acuan) -> disambung tanpa cek tampilan | total=%d",
+                         s.vid, gap, best_iou, c.same_spot_iou, 100.0 * area(d) / max(1.0, area(s.last_parked_bbox or s.bbox)), s.same_spot_n)
+            return best_iou
         if not cd["merged"] and s.sig is not None:
             if appearance_dist(s.sig, appearance_sig(frame, tuple(d[:4]))) > c.appearance_max_dist:
                 return None
@@ -2323,11 +2378,18 @@ class Cam1Monitor:
 
     def _base_payload(self, s, kind, t, photo_jpg):
         b = [int(v) for v in s.bbox]
+        voted = self._vote_cls(s)
+        if voted == 7:
+            jenis = "Truk"
+        elif voted == 2 and getattr(s, "is_pickup", False):
+            jenis = "Pickup"
+        else:
+            jenis = "Mobil"
         return {
             "timestamp": fmt_ts(t),
             "kamera_id": self.cfg.camera_id,
             "kamera_nama": self.cfg.camera_name,
-            "jenis_kendaraan": "Truk" if s.cls == 7 else "Mobil/Pickup",
+            "jenis_kendaraan": jenis,
             "confidence": round(float(s.max_conf), 4),
             "bbox_x1": b[0], "bbox_y1": b[1], "bbox_x2": b[2], "bbox_y2": b[3],
             "gambar_base64": b64(photo_jpg),
@@ -2373,6 +2435,7 @@ class Cam1Monitor:
                      _ph or "-")
             return
 
+        self._trim_evidence(s, max(t_out, s.t_last))
         docked = (s.t_dock_in is not None) if len(self.zones.data.get("dock") or []) >= 3 else None
         res = decide(s.samples, self.cfg, s.fk_seconds, self._fk_obs(s), self._fk_dist(s),
                      self._fk_stage(s), t_end=t_out, docked=docked,
@@ -2471,9 +2534,12 @@ class Cam1Monitor:
                 _fa_keep = True
                 log.info("FOTO-AWAL-AKHIR %s | status diisi %s (muatan awal %.2f -> akhir %.2f)", s.vid, _fa, res["early"], res["late"])
         # [TINGKAT-A] bukti arah tidak ada, tapi truk parkir dan ada orang bekerja di stage -> catat sebagai AKTIVITAS (arah tidak ditebak)
-        _lemah = (self.cfg.stage_act_down and not _fa_keep and res.get("review") and res.get("status") in (LOADING, UNLOADING) and res.get("source") not in ("orang_arah", "orang_arah_stage", "orang_jarak")
+        _lemah = (self.cfg.stage_act_down and not _fa_keep and res.get("review") and res.get("status") in (LOADING, UNLOADING) and res.get("source") not in ("skor", "forklift", "orang_arah", "orang_arah_stage", "orang_jarak")
+                  and (res.get("confidence", 0) < self.cfg.stage_act_min_conf)
                   and s.fk_seconds < self.cfg.fk_near_min)          # tebakan lemah tanpa forklift -> jangan dipertahankan
-        if ((res.get("status") in (None, UNSURE) or _lemah) and self.cfg.stage_act_min > 0 and s.stg_sec >= self.cfg.stage_act_min):
+        # Use pickup-specific stage_act_min for pickups
+        _stage_act_min = self.cfg.stage_act_min_pickup if getattr(s, "is_pickup", False) else self.cfg.stage_act_min
+        if ((res.get("status") in (None, UNSURE) or _lemah) and _stage_act_min > 0 and s.stg_sec >= _stage_act_min and not getattr(s, "is_box_body", False)):
             _tebakan = f" (tebakan sistem sebelumnya: {res['status']}, keyakinan {res['confidence']:.2f}, tidak dipakai)" if _lemah else ""
             res["status"] = STAGE_ACT
             res["source"] = "stage_orang"
@@ -2571,12 +2637,84 @@ class Cam1Monitor:
             foto_masuk_base64=b64(photo_in), foto_aktivitas_base64=b64(photo_act), foto_keluar_base64=b64(photo_out),
             foto_masuk_path=paths["masuk"], foto_aktivitas_path=paths["aktivitas"], foto_keluar_path=paths["keluar"],
         )
+        _hold = self.cfg.close_hold if (reason == "tidak_terlihat_lagi" and self.cfg.close_hold > 0) else 0
+        if _hold > 0:
+            self.held.append((s, payload, time.time() + _hold, t_out))
+            log.info("KELUAR-DITAHAN %s | penutup baru dikirim %.0f dtk lagi; dibatalkan bila kendaraan muncul lagi di tempat yang sama | masuk %s keluar %s | STATUS=%s",
+                     s.vid, _hold, fmt_ts(s.t_in), fmt_ts(t_out), res["status"])
+            return
         self.sender.send(payload)
         self.stats["selesai"] += 1
         log.info("KELUAR %s | masuk %s keluar %s | %.0f dtk | STATUS=%s%s | forklift dekat %.0f dtk | %s", s.vid,
                  fmt_ts(s.t_in), fmt_ts(t_out), dur, res["status"], " (PERLU REVIEW)" if res["review"] else "",
                  s.fk_seconds, res["reason"])
 
+    def _trim_evidence(self, s, t_seen):
+        """[FIX-BUKTI-SETELAH-HILANG] buang bukti yang lebih dari evidence_after dtk setelah kendaraan terakhir terlihat (salinan; asli disimpan untuk BUKA-ULANG)."""
+        lim = self.cfg.evidence_after
+        if lim <= 0 or getattr(s, "_ev_orig", None) is not None:
+            return
+        cut = t_seen + lim
+
+        def _tr(tr):
+            obs = tr.get("obs") or []
+            keep = [i for i, o in enumerate(obs) if o[0] <= cut]
+            if len(keep) == len(obs):
+                return tr, 0
+            n = dict(tr)
+            for k in ("obs", "dist", "stg", "pos", "wh", "crops"):
+                v = tr.get(k)
+                if isinstance(v, list) and len(v) == len(obs):
+                    n[k] = [v[i] for i in keep]
+            return n, len(obs) - len(keep)
+
+        pc, fk, dropped = [], [], 0
+        for tr in s.pc_tracks:
+            n, d = _tr(tr); pc.append(n); dropped += d
+        for tr in s.fk_tracks:
+            n, d = _tr(tr); fk.append(n); dropped += d
+        smp = [x for x in s.samples if x.get("t", 0) <= cut]
+        dropped += len(s.samples) - len(smp)
+        if dropped:
+            log.info("BUKTI-DIPOTONG %s | %d bukti (orang/forklift/sampel) terjadi > %.0f dtk setelah kendaraan terakhir terlihat (%s) -> tidak dipakai menentukan status",
+                     s.vid, dropped, lim, fmt_ts(t_seen))
+            s._ev_orig = (s.pc_tracks, s.fk_tracks, s.samples)
+            s.pc_tracks, s.fk_tracks, s.samples = pc, fk, smp
+
+    def _flush_held(self, force=False):
+        """[FIX-TAHAN-TUTUP] kirim SIKLUS_SELESAI yang masa tahannya habis (force=True: semuanya, saat program berhenti)."""
+        if not self.held:
+            return
+        nowt = time.time()
+        keep = []
+        for it in self.held:
+            s, payload, due, t_out = it
+            if force or nowt >= due:
+                self.sender.send(payload)
+                self.stats["selesai"] += 1
+                log.info("KELUAR %s | penutup ditahan dikirim | masuk %s keluar %s", s.vid, fmt_ts(s.t_in), fmt_ts(t_out))
+            else:
+                keep.append(it)
+        self.held = keep
+
+    def _revive_held(self, bb, now, p):
+        """[FIX-TAHAN-TUTUP] sesi yang penutupnya masih ditahan & kotaknya memuat kandidat baru ini -> (sesi, rasio_luas, porsi_di_dalam) atau None."""
+        c = self.cfg
+        if not self.held or any(it[4] for it in p["items"]):
+            return None
+        a = max(1.0, area(bb))
+        best = None
+        for it in self.held:
+            s = it[0]
+            for ref in (s.last_parked_bbox, s.bbox):
+                if ref is None:
+                    continue
+                q = a / max(1.0, area(ref))
+                inside = inter_area(bb, ref) / a
+                if inside >= c.revive_inside and c.revive_ratio <= q <= 2.0:
+                    if best is None or inside > best[2]:
+                        best = (it, q, inside)
+        return best
     # ---- pembaruan sesi -------------------------------------------------------------------
     @staticmethod
     def _fk_obs(s):
@@ -2917,6 +3055,13 @@ class Cam1Monitor:
             s.stg_photo_t = now
             s.photo_stg = to_jpg(crop_vehicle(frame, s.bbox, 0.25), 640, 78) or s.photo_stg
 
+    def _vote_cls(self, s):
+        """[FIX-KELAS-SUARA] kelas dengan total conf terbesar selama sesi (seri/ kosong -> kelas deteksi terakhir)."""
+        w = getattr(s, "cls_w", None)
+        if not self.cfg.cls_vote or not w:
+            return int(s.cls)
+        return int(max(w.items(), key=lambda kv: kv[1])[0])
+
     def _confirmed(self, s):
         return s.strong_hits >= self.cfg.confirm_hits
 
@@ -2926,9 +3071,22 @@ class Cam1Monitor:
         if cd["merged"]:
             # kotak gabungan forklift+kendaraan: sesi tetap hidup, tapi bbox/gerak/sampel/foto TIDAK dipercaya
             s.merged_n += 1
+            # Still update class from detection for cls_vote stability
+            if self.cfg.cls_vote and d.conf >= self.cfg.min_conf:
+                _w = getattr(s, "cls_w", None)
+                if _w is None:
+                    _w = s.cls_w = {}
+                _w[int(d.cls)] = _w.get(int(d.cls), 0.0) + float(d.conf)
         else:
             s.bbox = tuple(d[:4])
             s.conf, s.cls = d.conf, d.cls
+            if self.cfg.cls_vote and d.conf >= self.cfg.min_conf:      # [FIX-KELAS-SUARA] label jenis_kendaraan = kelas dominan sepanjang sesi, bukan deteksi terakhir
+                _w = getattr(s, "cls_w", None)
+                if _w is None:
+                    _w = s.cls_w = {}
+                _w[int(d.cls)] = _w.get(int(d.cls), 0.0) + float(d.conf)
+                # Update s.cls with voted class for stability
+                s.cls = self._vote_cls(s)
             s.max_conf = max(s.max_conf, d.conf)
             if d.conf >= c.confirm_conf:
                 s.strong_hits += 1
@@ -2982,7 +3140,7 @@ class Cam1Monitor:
                 _cr = crop_vehicle(frame, s.bbox, 0.08)
                 _o = orange_pct(_cr)
                 s.orange_n += 1
-                if c.orange_big_pct > 0 and _o >= c.orange_big_pct:
+                if c.orange_big_pct > 0 and _o >= c.orange_big_pct and not self._likely_truck_s(s):
                     s.orange_hi += 1          # crop didominasi forklift: jangan dipakai sebagai foto
                 else:
                     s.photo_last = to_jpg(_cr) or s.photo_last
@@ -3033,25 +3191,45 @@ class Cam1Monitor:
         """Gerbang anti sesi-hantu: kendaraan sejati (a) pernah parkir diam >= park_confirm dtk dan (b) bukan sekadar kotak
         yang menempel pada forklift (forklift + palet terbaca 'truk')."""
         c = self.cfg
+        is_pickup = getattr(s, "is_pickup", False)
+        # Use pickup-specific thresholds
+        park_confirm = c.park_confirm_pickup if is_pickup else c.park_confirm
+        announce_min_samples = c.announce_min_samples_pickup if is_pickup else c.announce_min_samples
+        
         why = None
         if not self._parked_enough(s):
-            _need = c.edge_park if getattr(s, "edge", False) and c.edge_park > 0 else c.park_confirm
+            _need = c.edge_park if getattr(s, "edge", False) and c.edge_park > 0 else park_confirm
             why = (f"belum pernah parkir diam >= {_need:.0f} dtk berturut-turut{' (kendaraan tepi)' if getattr(s, 'edge', False) else f' atau total >= {c.park_total:.0f} dtk'} "
                    f"(terpanjang {s.park_best:.0f} dtk, total {s.park_sum:.0f} dtk)")
             if s.far_n:
                 why += f"; {s.far_n} pembaruan parkir dengan kotak < {100.0 * c.dock_min_ratio:.1f}% luas ROI (masih jauh dari dermaga, tidak dihitung)"
         elif c.fk_ovl_max > 0 and s.n_upd >= c.fk_ovl_min_n and s.fk_ovl_n / s.n_upd > c.fk_ovl_max:
             why = f"kotaknya tertutup kotak forklift pada {s.fk_ovl_n}/{s.n_upd} pembaruan (bukan kendaraan)"
-        elif c.sess_orange_frac > 0 and s.orange_n >= 5 and s.orange_hi / s.orange_n >= c.sess_orange_frac:
+        elif c.sess_orange_frac > 0 and s.orange_n >= 5 and s.orange_hi / s.orange_n >= c.sess_orange_frac and not self._likely_truck_s(s):
             why = f"kotaknya didominasi warna oranye forklift pada {s.orange_hi}/{s.orange_n} crop (bukan kendaraan)"
-        elif (c.announce_min_samples > 0 and len(s.samples) < c.announce_min_samples and (s.t_last - s.t_in) < c.announce_wait
-              and not (c.announce_strong > 0 and s.strong_hits >= c.announce_strong and c.park_confirm > 0 and self._parked_enough(s))):
-            why = (f"bukti bak belum cukup ({len(s.samples)} < {c.announce_min_samples} sampel; bak tertutup orang/forklift terus-menerus), "
-                   f"menunggu sampai {c.announce_wait:.0f} dtk")
-        if why and not s.gate_logged:
+        elif (announce_min_samples > 0 and len(s.samples) < announce_min_samples and (s.t_last - s.t_in) < c.announce_wait
+              and not (s.strong_hits >= 15 and s.park_best >= 5.0)):
+            # Skip cargo sample requirement if is_pickup and forklift detected nearby
+            if is_pickup and s.fk_seconds >= c.fk_near_min:
+                pass  # Skip cargo sample check for pickups with forklift
+            else:
+                why = (f"bukti bak belum cukup ({len(s.samples)} < {announce_min_samples} sampel; bak tertutup orang/forklift terus-menerus), "
+                       f"menunggu sampai {c.announce_wait:.0f} dtk")
+        if why and (not s.gate_logged or why[:20] != getattr(s, "gate_why", "")):   # catat lagi bila ALASAN penahan berganti
             s.gate_logged = True
+            s.gate_why = why[:20]
             log.info("GERBANG-KENDARAAN %s | MASUK ditahan: %s", s.vid, why)
         return why is None
+
+    def _likely_truck_s(self, s):
+        """[FIX-KONTAINER-ORANYE-SESI] sesi truk sungguhan: kelas truk, conf YOLO tinggi, kotak besar/memanjang (sama dengan is_likely_truck di _classify)."""
+        # Exempt pickups from orange gate
+        if getattr(s, "is_pickup", False):
+            return True
+        if not self.cfg.orange_truck_exempt or int(s.cls) != 7 or float(s.max_conf) < 0.65:
+            return False
+        bw = max(1.0, s.bbox[2] - s.bbox[0]); bh = max(1.0, s.bbox[3] - s.bbox[1])
+        return (area(s.bbox) / max(1.0, self.zones.roi_area) >= 0.035) or (bw / bh >= 1.45)
 
     def _guard_fragment_of(self, bb, now):
         """[SESI-GANDA] sesi aktif terkonfirmasi yang kotaknya memuat kandidat kecil ini (pecahan truk), selain itu None."""
@@ -3084,6 +3262,22 @@ class Cam1Monitor:
             if self.guard_n in (1, 5, 20) or self.guard_n % 100 == 0:
                 log.info("SESI-GANDA-DITOLAK kotak kecil (luas %.0f%% kotak %s, conf=%.2f, pusat (%d,%d)) dianggap pecahan kendaraan yang sama, TIDAK dibuka sesi baru / tidak diserahterimakan | total=%d",
                          100.0 * area(bb) / max(1.0, area(_g.last_parked_bbox or _g.bbox)), _g.vid, float(p["items"][-1][2]), *center(bb), self.guard_n)
+            return
+        _rv = self._revive_held(bb, now, p)
+        if _rv is not None:
+            it, _q, _in = _rv
+            self.held.remove(it)
+            s = it[0]
+            log.info("BUKA-ULANG %s | kendaraan muncul lagi di tempat yang sama (luas %.0f%% kotak lama, %.0f%% di dalamnya, hilang %.0f dtk) "
+                     "-> penutup yang ditahan DIBATALKAN, sesi dilanjutkan, bukan sesi baru", s.vid, _q * 100, _in * 100, now - s.t_last)
+            if getattr(s, "_ev_orig", None) is not None:
+                s.pc_tracks, s.fk_tracks, s.samples = s._ev_orig
+                s._ev_orig = None
+            s.bbox, s.t_last, s.prev_t = bb, now, now
+            s.parked, s.parked_since, s.last_parked_bbox = False, None, None
+            s.moving_hist.clear()
+            s.reopened = getattr(s, "reopened", 0) + 1
+            self.sessions.append(s)
             return
         # [DEDUPE-SESI-AKTIF] kandidat yang muncul dekat titik masuk sesi aktif,
         # dengan ukuran dan tampilan sangat mirip, adalah track baru kendaraan
@@ -3289,6 +3483,7 @@ class Cam1Monitor:
         if c.det_log:
             self._det_log(now, fks)
 
+        self._flush_held()
         for s in list(self.sessions):
             if now - s.t_in > c.hard_max:
                 self._close(s, "batas_maksimum_sesi", s.t_last)
@@ -3329,7 +3524,7 @@ class Cam1Monitor:
                     log.debug("DATA-ORANG gagal: %s", _ex)
             if s.parked:
                 try:
-                    self._collect_person(s, frame, now, dets)
+                    self._collect_persons(s, frame, now, dets)
                 except Exception as _ex:
                     log.debug("DATA-ORANG gagal: %s", _ex)
                 try:
@@ -3487,6 +3682,7 @@ class Cam1Monitor:
             if not s.announced and s.t_last - s.t_in >= self.cfg.entry_seconds and self._confirmed(s) and self._vehicle_ok(s):
                 self._announce_entry(s)
             self._close(s, "program_berhenti", s.t_last)
+        self._flush_held(force=True)
 
 
 # ----------------------------------------------------------------------------------------------

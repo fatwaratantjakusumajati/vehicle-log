@@ -26,6 +26,9 @@ VERBOSE = os.environ.get("CARGO_ML_VERBOSE", "0") not in ("0", "", "false", "Fal
 # CARGO_SOFTEN_T > 1 membagi logit dengan T sebelum sigmoid (skala tetap 0..1, urutan tetap): skor tidak lagi menempel di 1.00.
 # 1.0 = perilaku lama.
 SOFTEN_T = max(1.0, float(os.environ.get("CARGO_SOFTEN_T", "1.0")))
+# Reject threshold: if "ditolak" (forklift/bukan_truk/tertutup) probability exceeds this, reject the prediction.
+# Default 0.5 means majority vote for reject classes triggers rejection.
+CARGO_REJECT_THRESHOLD = float(os.environ.get("CARGO_REJECT_THRESHOLD", "0.5"))
 
 try:
     from feature_extractor import extract_features
@@ -39,7 +42,14 @@ _load_attempted = False
 
 
 def is_available():
-    return os.path.isfile(CARGO_MODEL_PATH)
+    if not os.path.isfile(CARGO_MODEL_PATH):
+        return False
+    try:
+        with open(CARGO_MODEL_PATH, "rb") as f:
+            pickle.load(f)
+        return True
+    except Exception:
+        return False
 
 
 def _load():
@@ -125,7 +135,8 @@ def loaded_probability(crop_bgr):
         feat = extract_features(crop_bgr).reshape(1, -1)
         model = bundle["model"]
         agg = aggregate_by_status(model.predict_proba(feat)[0], model.classes_)
-        if agg.get("ditolak", 0.0) > 0.5:
+        # If reject classes (forklift/bukan_truk/tertutup) exceed threshold, reject
+        if agg.get("ditolak", 0.0) > CARGO_REJECT_THRESHOLD:
             return None
         p_load = agg.get("Bermuatan", 0.0)
         p_empty = agg.get("Kosong", 0.0)

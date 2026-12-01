@@ -288,6 +288,9 @@ CAM2_FRAGMENT_MAX_AREA_RATIO = float(os.environ.get("CAM2_FRAGMENT_MAX_AREA_RATI
 # parkir itu belum pergi -> buka lagi sesinya (tanpa MASUK baru) selama SIKLUS_SELESAI belum terkirim. 0 = mati.
 CAM2_REOPEN = int(os.environ.get("CAM2_REOPEN", "1"))
 CAM2_RESUME_SAMESPOT = int(os.environ.get("CAM2_RESUME_SAMESPOT", "1"))  # sesi parkir hanya boleh disambung oleh track di tempat yang sama
+# [FIX-CAM2-BUS] mobil MPV putih (mis. Avanza) sering dilabeli "bus" (kelas 5) oleh model -> dulu dibuang filter classes=[2].
+CAM2_BUS_AS_CAR = int(os.environ.get("CAM2_BUS_AS_CAR", "1"))
+CAM2_BUS_MIN_CONF = float(os.environ.get("CAM2_BUS_MIN_CONF", "0.35"))
 CAM2_REOPEN_CONFIRM_SECONDS = float(os.environ.get("CAM2_REOPEN_CONFIRM_SECONDS", "6"))   # terlihat terus selama ini baru dibuka lagi
 CAM2_REOPEN_MAX_GAP_SECONDS = float(os.environ.get("CAM2_REOPEN_MAX_GAP_SECONDS", "3"))   # jeda antar deteksi yang masih dianggap 'terus terlihat'
 REVISIT_RETENTION_EFF = max(REVISIT_RETENTION_SECONDS, PARKED_HOLD_SECONDS)
@@ -438,11 +441,16 @@ CARGO_RULE_BASED_FALLBACK = env("CARGO_RULE_BASED_FALLBACK", bool, required=Fals
 if CARGO_RULE_BASED_FALLBACK is None:
     CARGO_RULE_BASED_FALLBACK = False
 
+# New config: fall back to rule-based when ML returns None (rejected)
+CARGO_ML_REJECT_FALLBACK = env("CARGO_ML_REJECT_FALLBACK", bool, required=False)
+if CARGO_ML_REJECT_FALLBACK is None:
+    CARGO_ML_REJECT_FALLBACK = True
+
 CARGO_DISABLE_BED_CROP = env("CARGO_DISABLE_BED_CROP", bool, required=False)
 if CARGO_DISABLE_BED_CROP is None:
     CARGO_DISABLE_BED_CROP = False
 
-CARGO_ENTRY_CROPS_MAX = env("CARGO_ENTRY_CROPS_MAX", int, required=False) or 5
+CARGO_ENTRY_CROPS_MAX = env("CARGO_ENTRY_CROPS_MAX", int, required=False) or 10
 CARGO_MIN_AVG_CONFIDENCE = env("CARGO_MIN_AVG_CONFIDENCE", float, required=False) or 0.70
 CARGO_MOMENT_MIN_AGREEMENT = env(
     "CARGO_MOMENT_MIN_AGREEMENT", float, required=False
@@ -455,6 +463,9 @@ if CARGO_BOX_GATE_ENABLED is None:
     CARGO_BOX_GATE_ENABLED = True
 
 CARGO_BOX_CONFIRM_HITS = env("CARGO_BOX_CONFIRM_HITS", int, required=False) or 3
+
+# New config for reversible is_box_body
+NON_BOX_CLEAR_HITS = env("NON_BOX_CLEAR_HITS", int, required=False) or 5
 
 ACTIVITY_MODE = env("ACTIVITY_MODE", bool, required=False)
 if ACTIVITY_MODE is None:
@@ -496,7 +507,36 @@ def _cls_vote_is_decisive(vehicle, config=None):
 def _weighted_cls(vehicle, default_cls=None):
     weights = vehicle.get("cls_weights") or {}
     if weights:
-        return max(weights, key=weights.get)
+        # Get sorted classes by weight (descending)
+        sorted_classes = sorted(weights.items(), key=lambda kv: kv[1], reverse=True)
+        top_cls, top_weight = sorted_classes[0]
+        second_weight = sorted_classes[1][1] if len(sorted_classes) > 1 else 0.0
+        
+        # Hysteresis for {2, 7} transitions: require weight difference >= 0.15
+        # and 2+ consecutive frames with same max-weight class before switching
+        if top_cls in (2, 7) and second_weight > 0:
+            weight_diff = top_weight - second_weight
+            if weight_diff < 0.15:
+                # Weight difference too small, keep previous class if it was 2 or 7
+                prev_cls = vehicle.get("_prev_weighted_cls")
+                if prev_cls in (2, 7):
+                    return prev_cls
+        
+        # Track consecutive frames with same top class
+        if top_cls == vehicle.get("_prev_weighted_cls"):
+            vehicle["_cls_stable_count"] = vehicle.get("_cls_stable_count", 0) + 1
+        else:
+            vehicle["_cls_stable_count"] = 1
+        
+        # Only switch if stable for 2+ frames (for {2,7} transitions)
+        if top_cls in (2, 7) and vehicle["_cls_stable_count"] < 2:
+            prev_cls = vehicle.get("_prev_weighted_cls")
+            if prev_cls in (2, 7):
+                return prev_cls
+        
+        vehicle["_prev_weighted_cls"] = top_cls
+        return top_cls
+    
     votes = vehicle.get("cls_votes") or {}
     if votes:
         return max(votes, key=votes.get)
@@ -838,14 +878,17 @@ def best_recent_crop(vehicle):
 
 
 def best_cargo_detection(vehicle, top_n=5, debug_tag=None):
-    if vehicle.get("is_box_body"):
-        if debug_tag:
-            print(
-                f"[DEBUG-CARGO-VOTE] {vehicle.get('vehicle_id','?')}: SKIP cargo "
-                f"[{debug_tag}], sesi ini sudah dikunci sebagai BODI BOKS TERTUTUP "
-                f"-- isi muatan tidak mungkin dilihat dari kamera"
-            )
-        return CARGO_UNKNOWN, 0.0
+    is_pickup = vehicle.get("is_pickup", False)
+    skip_box_gate = is_pickup
+    
+    # Don't skip cargo detection immediately for is_box_body - let downstream logic decide
+    # But log it for debugging
+    if vehicle.get("is_box_body") and debug_tag:
+        print(
+            f"[DEBUG-CARGO-VOTE] {vehicle.get('vehicle_id','?')}: cargo detection "
+            f"[{debug_tag}], sesi ini dikunci sebagai BODI BOKS TERTUTUP "
+            f"-- ML classifier akan tetap dijalankan"
+        )
 
     if CARGO_MIN_AREA_RATIO > 0:
         best_ratio = vehicle.get("best_area_ratio", 1.0)
@@ -893,16 +936,19 @@ def best_cargo_detection(vehicle, top_n=5, debug_tag=None):
     votes = {}
     confidence_totals = {}
     box_hits = 0
+    non_box_hits = 0
 
     for idx, item in enumerate(candidates):
 
-        if CARGO_BOX_GATE_ENABLED:
-            _is_box_c, _ = _looks_like_closed_box(item["crop"])
+        if CARGO_BOX_GATE_ENABLED and not skip_box_gate:
+            _is_box_c, _ = _looks_like_closed_box(item["crop"], is_pickup=is_pickup)
             if _is_box_c:
                 box_hits += 1
+            else:
+                non_box_hits += 1
 
         prediction = detect_cargo_status(
-            item["crop"]
+            item["crop"], is_pickup=is_pickup
         )
 
         if debug_tag and SAVE_DEBUG_IMAGES:
@@ -967,21 +1013,33 @@ def best_cargo_detection(vehicle, top_n=5, debug_tag=None):
             + conf
         )
 
-    if CARGO_BOX_GATE_ENABLED and candidates:
+    if CARGO_BOX_GATE_ENABLED and not skip_box_gate and candidates:
         if box_hits >= (len(candidates) + 1) // 2:
             vehicle["box_body_hits"] = vehicle.get("box_body_hits", 0) + 1
+            # Decay non_box_hits on box hit
+            vehicle["non_box_hits"] = max(0, vehicle.get("non_box_hits", 0) - 1)
             if vehicle["box_body_hits"] >= CARGO_BOX_CONFIRM_HITS:
                 if not vehicle.get("is_box_body"):
                     print(
                         f"[CARGO-BOX] {vehicle.get('vehicle_id','?')}: dikunci sebagai "
                         f"BODI BOKS TERTUTUP ({vehicle['box_body_hits']}x momen berturut, "
-                        f"{box_hits}/{len(candidates)} crop) -- status muatan akan "
-                        f"'{CARGO_UNKNOWN}' untuk seluruh sesi ini"
+                        f"{box_hits}/{len(candidates)} crop)"
                     )
                 vehicle["is_box_body"] = True
-                return CARGO_UNKNOWN, 0.0
+                # Don't return UNKNOWN immediately - let ML classifier decide
         else:
-            vehicle["box_body_hits"] = 0
+            # Non-box majority: decay box_body_hits and increment non_box_hits
+            vehicle["box_body_hits"] = max(0, vehicle.get("box_body_hits", 0) - 1)
+            vehicle["non_box_hits"] = vehicle.get("non_box_hits", 0) + 1
+            # Clear is_box_body if enough consecutive non-box hits
+            if vehicle.get("is_box_body") and vehicle["non_box_hits"] >= NON_BOX_CLEAR_HITS:
+                print(
+                    f"[CARGO-BOX] {vehicle.get('vehicle_id','?')}: BODI BOKS TERTUTUP DILEPASKAN "
+                    f"({vehicle['non_box_hits']}x non-box berturut) -- kembali ke deteksi normal"
+                )
+                vehicle["is_box_body"] = False
+                vehicle["box_body_hits"] = 0
+                vehicle["non_box_hits"] = 0
 
     if not votes:
         return CARGO_UNKNOWN, 0.0
@@ -1046,7 +1104,7 @@ def best_cargo_detection(vehicle, top_n=5, debug_tag=None):
     return CARGO_UNKNOWN, 0.0
 
 
-def _soft_loaded_score(truck_crop):
+def _soft_loaded_score(truck_crop, is_pickup=False):
     if truck_crop is None or truck_crop.size == 0:
         return None
     if cargo_classifier is not None:
@@ -1060,18 +1118,12 @@ def _soft_loaded_score(truck_crop):
         except Exception:
             pass
     if CARGO_RULE_BASED_FALLBACK:
-        _st, _ = _detect_cargo_status_rule_based(truck_crop)
+        _st, _ = _detect_cargo_status_rule_based(truck_crop, is_pickup=is_pickup)
         if _st == CARGO_LOADED:
             return 0.8
         if _st == CARGO_EMPTY:
             return 0.2
     return None
-
-
-def _activity_box_fn(crop):
-    if not CARGO_BOX_GATE_ENABLED:
-        return False
-    return bool(_looks_like_closed_box(crop)[0])
 
 
 def determine_activity_type(cargo_in, cargo_out):
@@ -1106,7 +1158,7 @@ def _is_cargo_class(cls, config):
     return _is_truck_class(cls, config)
 
 
-PICKUP_LABEL = os.environ.get("PICKUP_LABEL", "Truk")
+PICKUP_LABEL = os.environ.get("PICKUP_LABEL", "Pickup")
 PICKUP_MIN_VALID_SAMPLES = int(float(os.environ.get("PICKUP_MIN_VALID_SAMPLES", "3")))
 
 
@@ -1117,7 +1169,7 @@ def _cargo_model_has_reject():
         if b is None:
             return False
         classes = {str(c) for c in b["model"].classes_}
-        return "bukan_truk" in classes
+        return any(c in classes for c in ("bukan_truk", "forklift", "tertutup"))
     except Exception:
         return False
 
@@ -1125,6 +1177,8 @@ def _cargo_model_has_reject():
 def _jenis_label(cls, config, vehicle=None):
     # [GENERIK] Per kamera: bila config punya "vehicle_label" (cam1), jenis tidak dibedakan.
     if config.get("vehicle_label"):
+        if vehicle is not None and vehicle.get("is_pickup"):
+            return PICKUP_LABEL
         return config["vehicle_label"]
     if cls == config.get("truck_class_id", 7):
         return "Truk"
@@ -1136,7 +1190,7 @@ def _jenis_label(cls, config, vehicle=None):
 def _maybe_mark_pickup(vehicle, voted_cls, config):
     """Mobil (cls 2) yang bak-nya lolos classifier >= N kali = pickup.
     HANYA aktif bila model punya kelas 'bukan_truk' (kalau tidak, SUV pun lolos)."""
-    if config.get("vehicle_label") or vehicle.get("is_pickup") or voted_cls != 2 or not _cargo_model_has_reject():
+    if vehicle.get("is_pickup") or voted_cls != 2 or not _cargo_model_has_reject():
         return
     st = vehicle.get("_act") or {}
     valid = (st.get("diag") or {}).get("sampel_masuk", 0)
@@ -1162,13 +1216,15 @@ def _crop_to_cargo_bed(truck_crop):
     return bed
 
 
-def detect_cargo_status(truck_crop):
+def detect_cargo_status(truck_crop, is_pickup=False):
+    _box_flag = False
     if CARGO_BOX_GATE_ENABLED:
-        _is_box, _box_metrics = _looks_like_closed_box(truck_crop)
+        _is_box, _box_metrics = _looks_like_closed_box(truck_crop, is_pickup=is_pickup)
         if DEBUG_MODE and _box_metrics:
             print(f"[DEBUG-CARGO-BOX-v1] is_box={_is_box} metrics={_box_metrics}")
         if _is_box:
-            return CARGO_UNKNOWN, 0.0
+            _box_flag = True
+            # Don't return UNKNOWN — let ML decide, but pass box flag
 
     ml_available = False
     if cargo_classifier is not None:
@@ -1181,12 +1237,19 @@ def detect_cargo_status(truck_crop):
         ml_result = cargo_classifier.predict(_crop_for_ml)
         if ml_result is not None:
             status, confidence = ml_result
+            if _box_flag and status == CARGO_LOADED:
+                # Box-like but ML says loaded → trust ML (could be covered bed with cargo)
+                return status, confidence * 0.8  # slight penalty
             return status, confidence
+        else:
+            # ML returned None (rejected) - fall back to rule-based if configured
+            if CARGO_ML_REJECT_FALLBACK:
+                return _detect_cargo_status_rule_based(truck_crop, is_pickup=is_pickup)
 
     if ml_available and not CARGO_RULE_BASED_FALLBACK:
         return CARGO_UNKNOWN, 0.0
 
-    return _detect_cargo_status_rule_based(truck_crop)
+    return _detect_cargo_status_rule_based(truck_crop, is_pickup=is_pickup)
 
 
 def update_cargo_history(vehicle, prediction):
@@ -1253,7 +1316,7 @@ def update_cargo_history(vehicle, prediction):
 
     return winning_status, avg_confidence
 
-def _looks_like_closed_box(truck_crop):
+def _looks_like_closed_box(truck_crop, is_pickup=False):
     if truck_crop is None or truck_crop.size < 5000:
         return False, {}
 
@@ -1284,9 +1347,17 @@ def _looks_like_closed_box(truck_crop):
     mean_var = float(np.mean(cell_vars))
     std_var = float(np.std(cell_vars))
 
-    metrics = {"mean_var": round(mean_var, 1), "std_var": round(std_var, 1)}
+    metrics = {"mean_var": round(mean_var, 1), "std_var": round(std_var, 1), "vehicle_type": "pickup" if is_pickup else "truck"}
 
-    is_box = mean_var < 180 and std_var < 90
+    # For pickups: use more tolerant thresholds (open bed has higher variance)
+    if is_pickup:
+        var_threshold = 300  # Higher tolerance for pickup beds
+        std_threshold = 150
+    else:
+        var_threshold = 180
+        std_threshold = 90
+
+    is_box = mean_var < var_threshold and std_var < std_threshold
 
     if is_box:
         panel_hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
@@ -1306,13 +1377,17 @@ def _looks_like_closed_box(truck_crop):
         metrics["hue_diff"] = round(hue_diff, 1)
         metrics["sat_diff"] = round(sat_diff, 1)
 
-        if hue_diff > 15 or sat_diff > 40:
+        # Check for tonneau cover: uniform color across top and bottom
+        if hue_diff < 10 and sat_diff < 20:
+            # Likely covered bed (tonneau cover) - treat as box
+            metrics["tonneau_likely"] = True
+        elif hue_diff > 15 or sat_diff > 40:
             is_box = False
 
     return bool(is_box), metrics
 
 
-def _is_usable_cargo_crop(crop):
+def _is_usable_cargo_crop(crop, is_pickup=False):
     if crop is None or crop.size == 0:
         return False
 
@@ -1326,8 +1401,13 @@ def _is_usable_cargo_crop(crop):
         return False
 
     aspect_ratio = crop_w / max(crop_h, 1)
-    if aspect_ratio > CARGO_ASPECT_RATIO_RELAXED_MAX:
-        return False
+    # For pickups: use relaxed aspect ratio immediately
+    if is_pickup:
+        if aspect_ratio > 3.0:
+            return False
+    else:
+        if aspect_ratio > CARGO_ASPECT_RATIO_RELAXED_MAX:
+            return False
 
     try:
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -1343,7 +1423,7 @@ def _is_usable_cargo_crop(crop):
     return True
 
 
-def _detect_cargo_status_rule_based(truck_crop):
+def _detect_cargo_status_rule_based(truck_crop, is_pickup=False):
     if truck_crop is None or truck_crop.size < 5000:
         return CARGO_UNKNOWN, 0.0
 
@@ -1352,7 +1432,7 @@ def _detect_cargo_status_rule_based(truck_crop):
         return CARGO_UNKNOWN, 0.0
 
     if not CARGO_BOX_GATE_ENABLED:
-        is_box, box_metrics = _looks_like_closed_box(truck_crop)
+        is_box, box_metrics = _looks_like_closed_box(truck_crop, is_pickup=is_pickup)
         if DEBUG_MODE:
             print(f"[DEBUG-CARGO-BOX-v1] is_box={is_box} metrics={box_metrics}")
         if is_box:
@@ -1375,7 +1455,17 @@ def _detect_cargo_status_rule_based(truck_crop):
     bed_edges = cv2.Canny(bed_gray_for_edges, 50, 150)
     bed_edge_density = float(np.sum(bed_edges > 0)) / bed_edges.size
 
-    if (vivid_ratio > 0.35 or dark_ratio > 0.5) and bed_edge_density > 0.03:
+    # Vehicle-type-specific thresholds
+    if is_pickup:
+        vivid_thresh = 0.25  # Lower threshold for pickup beds
+        dark_thresh = 0.45
+        edge_thresh = 0.025
+    else:
+        vivid_thresh = 0.35
+        dark_thresh = 0.5
+        edge_thresh = 0.03
+
+    if (vivid_ratio > vivid_thresh or dark_ratio > dark_thresh) and bed_edge_density > edge_thresh:
         return CARGO_LOADED, 0.7
 
 
@@ -1396,7 +1486,7 @@ def _detect_cargo_status_rule_based(truck_crop):
         score += 1.5
     if value_std > 25:
         score += 1
-    if bed_edge_density > 0.03:
+    if bed_edge_density > edge_thresh:
         score += 1
 
     if score >= 4.5:
@@ -1917,6 +2007,8 @@ class TruckTrackState:
             self._attach_track(best_match_v_id, track_id, timestamp)
             vehicle = self.vehicles[best_match_v_id]
             vehicle["last_bbox"] = bbox
+            vehicle["last_seen"] = timestamp
+            vehicle["time_out_seen"] = timestamp
             was_relinked = True
             return vehicle, is_new_track, was_relinked, was_return
 
@@ -1968,6 +2060,7 @@ class TruckTrackState:
                         self._attach_track(v_id, track_id, timestamp)
                         vehicle["last_bbox"] = bbox
                         vehicle["last_seen"] = timestamp
+                        vehicle["time_out_seen"] = timestamp
                         was_relinked = True
                         return vehicle, is_new_track, was_relinked, was_return
 
@@ -2056,11 +2149,18 @@ class TruckTrackState:
                 print(f"[{self.camera_id}] RESUME (bukan return visit): {v_id} muncul lagi "
                       f"cuma {gap:.1f}s setelah ditutup -- disambung ke sesi yang sama, "
                       f"MASUK TIDAK dihitung ulang")
+                # Keep original time_out as time_out_initial for audit
+                if vehicle.get("time_out") is not None:
+                    vehicle["time_out_initial"] = vehicle["time_out"]
                 vehicle["session_closed"] = False
                 vehicle["time_out"] = None
                 self._attach_track(v_id, track_id, timestamp)
                 vehicle["last_bbox"] = bbox
                 vehicle["last_seen"] = timestamp
+                vehicle["time_out_seen"] = timestamp
+                # Recalculate duration_seconds from time_in to now
+                if vehicle.get("time_in"):
+                    vehicle["duration_seconds"] = round(timestamp - vehicle["time_in"], 2)
                 was_relinked = True
                 return vehicle, is_new_track, was_relinked, was_return
 
@@ -2074,6 +2174,9 @@ class TruckTrackState:
 
             print(f"[{self.camera_id}] RETURN VISIT: {v_id} kembali setelah "
                   f"{gap:.0f}s")
+            # Keep original time_out as time_out_initial for audit
+            if vehicle.get("time_out") is not None:
+                vehicle["time_out_initial"] = vehicle["time_out"]
             vehicle["session_closed"] = False
             vehicle["time_out"] = None
             vehicle["entered"] = False
@@ -2235,6 +2338,7 @@ class TruckTrackState:
                     self._attach_track(v_id, track_id, timestamp)
                     vehicle["last_bbox"] = bbox
                     vehicle["last_seen"] = timestamp
+                    vehicle["time_out_seen"] = timestamp
                     was_relinked = True
                     return vehicle, is_new_track, was_relinked, was_return
                 elif not _gap_ok:
@@ -2291,6 +2395,7 @@ class TruckTrackState:
                     self._attach_track(_best_v_id, track_id, timestamp)
                     _best_vehicle["last_bbox"] = bbox
                     _best_vehicle["last_seen"] = timestamp
+                    _best_vehicle["time_out_seen"] = timestamp
                     was_relinked = True
                     return _best_vehicle, is_new_track, was_relinked, was_return
                 else:
@@ -2477,6 +2582,8 @@ class TruckTrackState:
         vehicle["last_seen"] = timestamp
         vehicle["last_bbox"] = bbox
         vehicle["last_track_id"] = track_id
+        # Update time_out_seen on every detection for accurate duration calculation
+        vehicle["time_out_seen"] = timestamp
 
         self._update_motion_state(vehicle, bbox, timestamp)
 
@@ -2523,18 +2630,27 @@ class TruckTrackState:
                         "last_usable_cargo_crop_ts", vehicle.get("first_seen", timestamp)
                     )
                     time_since_usable = timestamp - last_usable_ts
+                    is_pickup = vehicle.get("is_pickup", False)
+                    # For pickups: use relaxed aspect ratio immediately, don't wait for CARGO_ASPECT_RELAX_SECONDS
+                    if is_pickup:
+                        relaxed_max = 3.0  # More relaxed for pickups
+                        wait_seconds = 0.0
+                    else:
+                        relaxed_max = CARGO_ASPECT_RATIO_RELAXED_MAX
+                        wait_seconds = CARGO_ASPECT_RELAX_SECONDS
+                    
                     if (
                         not _cargo_too_small
-                        and time_since_usable >= CARGO_ASPECT_RELAX_SECONDS
-                        and aspect_ratio <= CARGO_ASPECT_RATIO_RELAXED_MAX
+                        and time_since_usable >= wait_seconds
+                        and aspect_ratio <= relaxed_max
                     ):
                         is_usable_cargo = True
                         if DEBUG_MODE:
                             print(
                                 f"[FIX-CAM1-CARGO-ASPECT-ADAPTIVE-v1] {vehicle.get('vehicle_id')}: "
-                                f"ambang dilunakkan jadi {CARGO_ASPECT_RATIO_RELAXED_MAX} "
+                                f"ambang dilunakkan jadi {relaxed_max} "
                                 f"(sudah {time_since_usable:.1f}s sejak crop cargo usable terakhir, "
-                                f"aspect_ratio={aspect_ratio:.2f})"
+                                f"aspect_ratio={aspect_ratio:.2f}, pickup={is_pickup})"
                             )
 
                 if is_usable_cargo:
@@ -2778,12 +2894,14 @@ class TruckTrackState:
         if vehicle.get("session_closed"):
             return False
 
+        # Use actual last-seen time (time_out_seen) instead of declaration time
         vehicle["time_out"] = timestamp
+        vehicle["time_out_seen"] = vehicle.get("time_out_seen", timestamp)
         vehicle["cargo_out"] = status_muatan_keluar
         vehicle["session_closed"] = True
 
         if vehicle.get("time_in"):
-            vehicle["duration_seconds"] = round(timestamp - vehicle["time_in"], 2)
+            vehicle["duration_seconds"] = round(vehicle["time_out_seen"] - vehicle["time_in"], 2)
         else:
             vehicle["duration_seconds"] = 0.0
 
@@ -2810,20 +2928,44 @@ class TruckTrackState:
             except Exception as _e:
                 print(f"[DOCK] summarize gagal (diabaikan): {_e}")
                 _sum_txt, _sum_info = None, None
-            if _sum_info is not None:
+            
+            # Only use summarize() result if multiple transitions detected (more than 1 timeline event)
+            _tl = vehicle.get("timeline_events") or []
+            _use_summarize = _sum_info is not None and len(_tl) > 1
+            
+            if _use_summarize:
                 # [MULTI-EVENT] ringkasan sesi = gabungan SEMUA kejadian, bukan satu kesimpulan awal-vs-akhir
                 _act = dict(_act)
                 _act["activity"] = _sum_info["activity"]
                 _act["source"] = _sum_info["source"]
                 _act["confidence"] = _sum_info["confidence"]
                 _act["reason"] = _sum_info["reason"]
+                # Normalize activity labels to match activity_estimator constants
+                _activity = _sum_info["activity"]
+                if _activity == "Mengambil Muatan (Loading)":
+                    _activity = LOADING
+                elif _activity == "Bongkar Muatan (Unloading)":
+                    _activity = UNLOADING
+                elif _activity == "Transit / membawa Muatan":
+                    _activity = TRANSIT
+                elif _activity == "Lewat Kosong":
+                    _activity = EMPTY_PASS
+                elif _activity == "Tidak Dapat Dipastikan":
+                    _activity = UNKNOWN
+                _act["activity"] = _activity
             vehicle["activity_type"] = _act["activity"]
             vehicle["activity_info"] = _act
             _tl = vehicle.get("timeline_events") or []
             if _tl:
                 # status muatan keluar mengikuti LABEL RINGKASAN siklus (Loading -> Bermuatan, Unloading -> Kosong)
-                _last = _act.get("activity") or _tl[-1]["activity"]  # label ringkasan (dominan), bukan event terakhir yang bisa artefak
-                _act["_cargo_out_override"] = CARGO_LOADED if "Loading" in _last else (CARGO_EMPTY if "Unloading" in _last else None)
+                # Use activity constant instead of string matching
+                _activity = _act.get("activity")
+                if _activity == LOADING:
+                    _act["_cargo_out_override"] = CARGO_LOADED
+                elif _activity == UNLOADING:
+                    _act["_cargo_out_override"] = CARGO_EMPTY
+                else:
+                    _act["_cargo_out_override"] = None
             # [FIX-CARGO-LABEL] Label muatan MASUK harus sejalan dengan penilaian keadaan-tiba milik activity_estimator
             # (dulu pakai median >= 0.5 sehingga skor 0.502 berlabel "Bermuatan" padahal estimator menilai "kosong",
             # menghasilkan label bertentangan "Bermuatan -> Kosong" dengan aktivitas Loading).
@@ -2838,8 +2980,13 @@ class TruckTrackState:
                 vehicle["cargo_in"] = CARGO_UNKNOWN
             else:
                 vehicle["cargo_in"] = CARGO_LOADED if _act["score_in"] >= 0.5 else CARGO_EMPTY
-            vehicle["cargo_out"] = (CARGO_UNKNOWN if _act["score_out"] is None else
-                                    (CARGO_LOADED if _act["score_out"] >= 0.5 else CARGO_EMPTY))
+            
+            # Use departure_state for cargo_out determination (same logic as cargo_in)
+            _ast_out = _act.get("departure_state") or (_act["score_out"] >= 0.5 and "penuh" or "kosong")
+            vehicle["cargo_out"] = {
+                "kosong": CARGO_EMPTY, "penuh": CARGO_LOADED, "ragu": CARGO_UNKNOWN
+            }.get(_ast_out, CARGO_UNKNOWN)
+            
             if _act.get("_cargo_out_override"):
                 vehicle["cargo_out"] = _act["_cargo_out_override"]
             print(f"[ACTIVITY] {vehicle.get('vehicle_id', '?')}: {_act['activity']} "
@@ -3163,20 +3310,55 @@ def extract_roi(frame, roi_config):
     return frame[ry1:ry2, rx1:rx2].copy()
 
 
-def run_inference(model, roi_frame, classes_allowed, confidence_min=CONFIDENCE_MIN):
+def _bus_jadi_mobil(result):
+    """Ubah kotak berlabel bus(5) jadi car(2) bila kepercayaan cukup & tidak menumpuk dengan kotak car."""
+    try:
+        if result is None or result.boxes is None or len(result.boxes) == 0:
+            return result
+        d = result.boxes.data
+        ci, fi = d.shape[1] - 1, d.shape[1] - 2
+        cls = d[:, ci].tolist(); conf = d[:, fi].tolist(); xy = d[:, :4].tolist()
+        if 5 not in [int(c) for c in cls]:
+            return result
+        def iou(a, b):
+            iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+            inter = iw * ih
+            u = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter
+            return inter / u if u > 0 else 0.0
+        keep = []
+        for k in range(len(cls)):
+            if int(cls[k]) == 5:
+                if conf[k] < CAM2_BUS_MIN_CONF:
+                    continue
+                if any(int(cls[m]) == 2 and iou(xy[k], xy[m]) > 0.6 for m in range(len(cls))):
+                    continue  # objek yang sama sudah terdeteksi sebagai car
+                d[k, ci] = 2
+            keep.append(k)
+        if len(keep) != len(cls):
+            import torch
+            result = result[torch.tensor(keep, dtype=torch.long)] if keep else result[torch.zeros(0, dtype=torch.long)]
+    except Exception as e:
+        print(f"[cam2] BUS->MOBIL gagal ({e}); dilewati")
+    return result
+
+
+def run_inference(model, roi_frame, classes_allowed, confidence_min=CONFIDENCE_MIN, bus_as_car=False):
     roi_resized, scale = prepare_roi_for_inference(roi_frame)
+    _cls = list(classes_allowed) + [5] if (bus_as_car and 5 not in classes_allowed) else classes_allowed
 
     results = model.track(
         roi_resized,
         imgsz=INFER_TARGET_WIDTH,
         conf=confidence_min,
         iou=IOU_THRESHOLD,
-        classes=classes_allowed,
+        classes=_cls,
         persist=True,
         verbose=False,
         tracker=TRACKER_CONFIG,
     )
     result = results[0] if results else None
+    if bus_as_car:
+        result = _bus_jadi_mobil(result)
     return result, scale
 
 def fetch_snapshot(channel, timeout=4):
@@ -3249,7 +3431,7 @@ def _plate_snapshot_worker(tracks, vehicle, snap_channel, roi_config, bbox, roi_
     if roi_h:
         y_ratio = max(0.0, min(1.0, fresh_bbox[3] / roi_h))
 
-    usable_cargo = cargo_detection_enabled and _is_usable_cargo_crop(snap_crop)
+    usable_cargo = cargo_detection_enabled and _is_usable_cargo_crop(snap_crop, is_pickup=vehicle.get("is_pickup", False))
 
     tracks.add_plate_snapshot_crop(vehicle, snap_crop, conf, timestamp,
                                     snap_frame_area=(snap_w * snap_h),
@@ -3355,6 +3537,7 @@ _FK_GATE_LOGGED = set()
 _FK_CONFIRMED_LOGGED = set()
 _FK_T0 = None
 FORKLIFT_TRUCK_ASPECT_MIN = float(os.environ.get("FORKLIFT_TRUCK_ASPECT_MIN", "1.65"))
+FORKLIFT_TRUCK_ASPECT_MIN_PICKUP = float(os.environ.get("FORKLIFT_TRUCK_ASPECT_MIN_PICKUP", "1.2"))  # Lower for pickups
 # [FIX-GRANMAX] Granmax/pickup/van dari belakang berbentuk hampir KOTAK (w/h 1.1-1.2) sehingga lolos aturan aspek di atas, lalu
 # forklift_yolo.pt memberi conf 0.87-0.88 dengan cover 0.97 -> dikunci sebagai forklift dan dibuang (log 07 & 08 Okt: TRK_0132
 # 541x487 dan TRK_0001 952x789). Forklift asli di cam1 kecil (bbox log: 53x90, 67x67, 75x64 px = 0.2-0.6% area ROI), sedangkan
@@ -3863,9 +4046,11 @@ def _handle_detections_impl(config, result, scale, roi_frame, tracks, now, cam_n
         # Dari log: truk memberi conf forklift 0.82-0.93 (sama dengan forklift asli), jadi conf saja
         # tidak bisa memisahkan; bentuk kotak bisa. Gate dilewati total (hemat CPU juga).
         # Matikan aturan ini dengan FORKLIFT_TRUCK_ASPECT_MIN=0.
+        # For pickups (class 2): use lower aspect ratio threshold
+        _aspect_min = FORKLIFT_TRUCK_ASPECT_MIN_PICKUP if cls == 2 else FORKLIFT_TRUCK_ASPECT_MIN
         _wide_truck_shape = (
-            FORKLIFT_TRUCK_ASPECT_MIN > 0
-            and (width / max(1.0, height)) >= FORKLIFT_TRUCK_ASPECT_MIN
+            _aspect_min > 0
+            and (width / max(1.0, height)) >= _aspect_min
         )
         _big_vehicle_shape = (
             FORKLIFT_GATE_MAX_AREA_RATIO > 0 and roi_area > 0
@@ -3980,8 +4165,9 @@ def _handle_detections_impl(config, result, scale, roi_frame, tracks, now, cam_n
                 if ACTIVITY_MODE:
                     activity_estimator.set_t0(_FK_T0 if _FK_T0 is not None else now)
                     _ta = time.perf_counter()
+                    is_pickup = vehicle.get("is_pickup", False)
                     activity_estimator.add_samples(
-                        vehicle, now, _soft_loaded_score, _activity_box_fn
+                        vehicle, now, lambda c: _soft_loaded_score(c, is_pickup=is_pickup), lambda c: _looks_like_closed_box(c, is_pickup=is_pickup)[0]
                     )
                     _PERF["act"] = _PERF.get("act", 0.0) + (time.perf_counter() - _ta)
                     _maybe_mark_pickup(vehicle, _periodic_voted_cls, config)
@@ -4067,9 +4253,9 @@ def _handle_detections_impl(config, result, scale, roi_frame, tracks, now, cam_n
             elif (
                 config["cargo_detection"]
                 and crop_enhanced is not None
-                and _is_truck_class(voted_cls, config)
+                and _is_cargo_class(voted_cls, config)
             ):
-                status_muatan_return, _ = detect_cargo_status(crop_enhanced)
+                status_muatan_return, _ = detect_cargo_status(crop_enhanced, is_pickup=vehicle.get("is_pickup", False))
             else:
                 status_muatan_return = CARGO_UNKNOWN
 
@@ -4223,7 +4409,7 @@ def _handle_detections_impl(config, result, scale, roi_frame, tracks, now, cam_n
 
                 if ACTIVITY_MODE:
                     status_muatan = activity_estimator.arrival_label(vehicle) or ACTIVITY_PENDING_LABEL
-                elif config["cargo_detection"] and _is_truck_class(final_cls, config):
+elif config["cargo_detection"] and _is_cargo_class(final_cls, config):
                     _latched = vehicle.get("cargo_in_latched")
                     if _latched is not None:
                         status_muatan = _latched[0]
@@ -4373,7 +4559,7 @@ def check_lost_tracks(config, tracks, now, cam_name):
 
         if ACTIVITY_MODE:
             status_muatan_keluar = ACTIVITY_PENDING_LABEL
-        elif config["cargo_detection"] and _is_truck_class(final_cls, config):
+        elif config["cargo_detection"] and _is_cargo_class(final_cls, config):
             status_muatan_keluar, _ = best_cargo_detection(vehicle, debug_tag="KELUAR")
         else:
             status_muatan_keluar = CARGO_UNKNOWN
@@ -4641,7 +4827,8 @@ def _camera_loop_body(config, tracks):
                 pass
             _LAST_SNAPSHOT_TIME[cam_name] = now
 
-        result, scale = run_inference(model, roi_frame, classes_allowed, confidence_min)
+        result, scale = run_inference(model, roi_frame, classes_allowed, confidence_min,
+                                      bus_as_car=bool(CAM2_BUS_AS_CAR and cam_name == "cam2"))
 
         frame_count += 1
 

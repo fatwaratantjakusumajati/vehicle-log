@@ -55,6 +55,7 @@ ACT_TR_MIN_BASE_UNLOAD = _f("ACT_TR_MIN_BASE_UNLOAD", 0.50)
 ACT_TR_MAX_BASE_LOAD = _f("ACT_TR_MAX_BASE_LOAD", 0.90)
 ACT_MIN_SEPARATION_SECONDS = _f("ACT_MIN_SEPARATION_SECONDS", 8.0)
 BOX_CONFIRM_HITS = _i("CARGO_BOX_CONFIRM_HITS", 5)
+NON_BOX_CLEAR_HITS = _i("NON_BOX_CLEAR_HITS", 5)
 ACT_FORKLIFT_NEAR_SECONDS = _f("ACT_FORKLIFT_NEAR_SECONDS", 15.0)
 ACT_FORKLIFT_NEAR_MARGIN = _f("ACT_FORKLIFT_NEAR_MARGIN", 0.30)
 
@@ -269,10 +270,12 @@ def add_samples(vehicle, now, score_fn, box_fn):
     if last is not None and _forklift_near(vehicle.get("last_bbox"), now):
         st["fk_seconds"] += min(3.0, max(0.0, now - last))
 
+    # Track box_body_hits and non_box_hits for reversible is_box_body
     if vehicle.get("is_box_body"):
         _bump(st, "bodi_boks")
-        return
-
+        # Don't return immediately - let downstream logic decide
+        # But still track box streak for potential re-confirmation
+    
     crops = [c for c in (vehicle.get("act_crops") or vehicle.get("recent_crops") or [])
              if c.get("usable_cargo", True) and c.get("timestamp", 0.0) > st["last_crop_ts"]]
     if not crops:
@@ -296,12 +299,22 @@ def add_samples(vehicle, now, score_fn, box_fn):
     if is_box:
         _bump(st, "dinilai_boks")
         st["box_streak"] += 1
+        st["non_box_streak"] = 0
         if st["box_streak"] >= BOX_CONFIRM_HITS:
             vehicle["is_box_body"] = True
             print(f"[ACTIVITY] {vehicle.get('vehicle_id', '?')}: dikunci BODI BOKS TERTUTUP "
                   f"({st['box_streak']}x berturut) -> status 'Tidak Dapat Dipastikan'")
         return
-    st["box_streak"] = 0
+    else:
+        st["box_streak"] = 0
+        st["non_box_streak"] = st.get("non_box_streak", 0) + 1
+        # Clear is_box_body if enough consecutive non-box hits
+        if vehicle.get("is_box_body") and st["non_box_streak"] >= NON_BOX_CLEAR_HITS:
+            vehicle["is_box_body"] = False
+            st["box_streak"] = 0
+            st["non_box_streak"] = 0
+            print(f"[ACTIVITY] {vehicle.get('vehicle_id', '?')}: BODI BOKS TERTUTUP DILEPASKAN "
+                  f"({st['non_box_streak']}x non-box berturut) -- kembali ke deteksi normal")
 
     try:
         score = score_fn(crop)
@@ -501,7 +514,10 @@ def decide(vehicle):
     st = vehicle.get("_act") or _state(vehicle)
     # [FIX-FK-EVIDENCE] Forklift yang terlihat DI DALAM crop truk sendiri (crop dibuang karena oranye) adalah bukti
     # kontak yang langsung: tiap crop ~1 detik. Ambil yang terbesar dari dua ukuran kedekatan itu.
-    fk = max(st.get("fk_seconds", 0.0), float(st.get("orange_skipped", 0)))
+    fk_seconds = st.get("fk_seconds", 0.0)
+    orange_skipped = st.get("orange_skipped", 0)
+    # Convert orange_skipped to estimated seconds (assume ~0.5s per crop at 4fps)
+    fk = max(fk_seconds, orange_skipped * 0.5)
     fk_note = (f"; forklift aktif di sekitar truk ~{fk:.0f}s" if fk >= ACT_FORKLIFT_NEAR_SECONDS
                else f"; forklift dekat ~{fk:.0f}s (< ambang {ACT_FORKLIFT_NEAR_SECONDS:.0f}s)")
     ctx = {"a_state": None}
@@ -516,7 +532,7 @@ def decide(vehicle):
     if _osk:
         fk_note += f"; {_osk} crop dibuang karena ada forklift di dalam crop"
 
-    def out(activity, reason, s_in=None, s_out=None, delta=None, conf=0.0, n_in=0, n_out=0):
+    def out(activity, reason, s_in=None, s_out=None, delta=None, conf=0.0, n_in=0, n_out=0, departure_state=None):
         activity, reason, conf, source = _forklift_fallback(activity, reason, delta, conf, fk, s_in, s_out, n_in,
                                                             a_state=ctx["a_state"])
         if source is None:
@@ -525,6 +541,7 @@ def decide(vehicle):
             "activity": activity,
             "source": source,
             "arrival_state": ctx["a_state"],  # kosong | penuh | ragu | None
+            "departure_state": departure_state,  # kosong | penuh | ragu | None
             "reason": reason + fk_note,
             "score_in": None if s_in is None else round(s_in, 3),
             "score_out": None if s_out is None else round(s_out, 3),
@@ -535,7 +552,11 @@ def decide(vehicle):
         }
 
     if vehicle.get("is_box_body"):
-        return out(UNKNOWN, "bodi boks tertutup, isi tidak terlihat")
+        # Don't return UNKNOWN immediately - let downstream logic decide
+        # But log it for debugging
+        print(f"[ACTIVITY] {vehicle.get('vehicle_id', '?')}: bodi boks tertutup, "
+              f"melanjutkan deteksi aktivitas (ML classifier akan menentukan)")
+        # Continue instead of returning UNKNOWN
 
     arrival = st["arrival"]
     if len(arrival) < ACT_MIN_PHASE_SAMPLES:
@@ -553,6 +574,9 @@ def decide(vehicle):
                    s_in=s_in, n_in=len(arrival), n_out=len(departure))
 
     s_out = _median([s for _, s in departure])
+    # Compute departure_state using the same logic as arrival_state
+    dep_scores = [s for _, s in departure]
+    departure_state, _ = _arrival_state(dep_scores)
     delta = s_out - s_in
     n_in, n_out = len(arrival), len(departure)
     # [FIX-SMALL-LOAD] ambang efektif: lebih rendah kalau ada bukti forklift
@@ -561,20 +585,20 @@ def decide(vehicle):
 
     if delta >= d_min:
         return out(LOADING, f"muatan bertambah (+{delta:.2f}, ambang {d_min:.2f})", s_in, s_out, delta,
-                   min(1.0, delta / (2 * d_min)) * sample_factor, n_in, n_out)
+                   min(1.0, delta / (2 * d_min)) * sample_factor, n_in, n_out, departure_state=departure_state)
     if delta <= -d_min and ctx["a_state"] == "kosong":
         # Truk yang tiba KOSONG tidak mungkin dibongkar: skor turun itu noise (mis. orang lewat di crop tiba).
         return out(UNKNOWN, f"tiba kosong (median {s_in:.2f}, terendah {_s_low:.2f}) tetapi skor turun {delta:.2f}: "
-                            f"dianggap noise", s_in, s_out, delta, 0.0, n_in, n_out)
+                            f"dianggap noise", s_in, s_out, delta, 0.0, n_in, n_out, departure_state=departure_state)
     if delta <= -d_min:
         return out(UNLOADING, f"muatan berkurang ({delta:.2f}, ambang {d_min:.2f})", s_in, s_out, delta,
-                   min(1.0, -delta / (2 * d_min)) * sample_factor, n_in, n_out)
+                   min(1.0, -delta / (2 * d_min)) * sample_factor, n_in, n_out, departure_state=departure_state)
 
     # [FIX-ARRIVAL-STATE] aturan lintas-batas 0.5 dicabut: median tiba yang tipis di 0.5 membuatnya salah membalik arah.
 
     stable_conf = max(0.0, 1.0 - abs(delta) / ACT_DELTA_MIN) * sample_factor
     if s_in >= 0.5 and s_out >= 0.5:
-        return out(TRANSIT, "muatan tetap ada (perubahan kecil)", s_in, s_out, delta, stable_conf, n_in, n_out)
+        return out(TRANSIT, "muatan tetap ada (perubahan kecil)", s_in, s_out, delta, stable_conf, n_in, n_out, departure_state=departure_state)
     if s_in < 0.5 and s_out < 0.5:
-        return out(EMPTY_PASS, "tetap kosong (perubahan kecil)", s_in, s_out, delta, stable_conf, n_in, n_out)
-    return out(UNKNOWN, "skor di sekitar batas, perubahan kecil", s_in, s_out, delta, 0.0, n_in, n_out)
+        return out(EMPTY_PASS, "tetap kosong (perubahan kecil)", s_in, s_out, delta, stable_conf, n_in, n_out, departure_state=departure_state)
+    return out(UNKNOWN, "skor di sekitar batas, perubahan kecil", s_in, s_out, delta, 0.0, n_in, n_out, departure_state=departure_state)
