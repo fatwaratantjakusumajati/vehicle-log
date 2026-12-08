@@ -82,6 +82,7 @@ import json
 import logging
 import math
 import queue
+import re
 import sys
 import threading
 import time
@@ -478,6 +479,7 @@ class Cfg:
         self.photo_interval = e("CAM1_PHOTO_INTERVAL", 1.0)
         self.fk_trans_dir = os.environ.get("CAM1_FK_TRANS_DIR", "").strip().strip('"')   # simpan foto PENUH saat forklift menaruh/mengambil (diagnosis); kosong = mati
         self.sample_dir = os.environ.get("CAM1_SAMPLE_DIR", "").strip().strip('"')   # simpan potongan bak tiap sampel (bahan latih ulang); kosong = mati
+        self.pickup_min_samples = e("CAM1_PICKUP_MIN_SAMPLES", 2, int)
 
         # n8n
         self.n8n_timeout = e("N8N_TIMEOUT_SECONDS", 10.0)
@@ -980,12 +982,14 @@ def person_direction(tracks, cfg, camera_axis=None):
 
         # 1. Cari momen membawa: baik run stabil (_pc_runs) MAUPUN puncak tunggal kuat (p >= 0.55)
         runs = _pc_runs(obs, cfg.pc_hi, cfg.pc_lo, cfg.pc_min_run)
-        # [STAGE-DROP] Aksi menaruh di stage: transisi bawa->kosong yang titik kosongnya berada di stage.
-        # Sinyal Unloading lemah (orang benar-benar meletakkan barang di stage), dipakai sbg fallback.
+        # [STAGE-DROP] Aksi menaruh di stage: transisi bawa->kosong yang titik kosongnya berada di stage,
+        # HANYA bila orang tersebut sebelumnya berada dekat kendaraan (berjalan dari truk ke stage, bukan kedipan di stage).
         for j in range(len(runs) - 1):
             if runs[j][0] and not runs[j + 1][0]:
                 i_drop = runs[j + 1][1]
-                if 0 <= i_drop < len(stg) and stg[i_drop]:
+                i_start = max(0, runs[j][1] - 3)
+                came_from_vehicle = any(dist[k] <= cfg.pc_near for k in range(i_start, i_drop + 1))
+                if came_from_vehicle and 0 <= i_drop < len(stg) and stg[i_drop]:
                     stage_drop_u += 1
         if not runs:
             for idx, (t_val, p_val) in enumerate(obs):
@@ -1114,6 +1118,10 @@ def person_direction(tracks, cfg, camera_axis=None):
         return res
 
     agree = abs(L - U) / n
+    min_agree = float(getattr(cfg, "pc_min_agree", 0.0) or 0.0)
+    if min_agree > 0 and agree < min_agree:
+        res["reason"] += f" (selisih {agree:.2f} < {min_agree:.2f})"
+        return res
     strong_single = (n == 1 and any(abs(s) >= 2.5 for s in vote_scores))
     if n < cfg.pc_min_votes and not strong_single:
         res["reason"] += f" (butuh min {cfg.pc_min_votes} suara)"
@@ -2032,19 +2040,23 @@ class Cam1Monitor:
         """'forklift' = buang | 'merged' = kotak gabungan forklift+kendaraan | 'ok' = kendaraan bersih."""
         c = self.cfg
         a_d = area(d)
+        on_announced = any(
+            s_.announced and iou(d, r) >= 0.5
+            for s_ in self.sessions
+            for r in ([s_.bbox] + ([s_.last_parked_bbox] if s_.last_parked_bbox else []))
+        )
         for fk in fks:
             inter = inter_area(d, fk)
             if inter <= 0:
                 continue
             a_f = area(fk)
-            if inter / a_d >= 0.6 or iou(d, fk) >= 0.4:
-                return "forklift"
-            if inter / a_f >= 0.6:
+            if inter / a_d >= 0.6:
+                return "merged" if (on_announced and a_d > 1.3 * a_f) else "forklift"
+            if iou(d, fk) >= 0.4 or inter / a_f >= 0.6:
                 return "merged" if a_d > 1.3 * a_f else "forklift"
         # [FIX-TRUK-DIBUANG] kotak yang menumpuk kuat (IoU>=0.5) dengan kendaraan terkonfirmasi = kendaraan itu sendiri. Oranye dari
         # forklift di sekitarnya tidak boleh membuat truk dibuang sebagai forklift (penyebab sesi hilang lalu "diambil alih" benda lain).
-        if any(s_.announced and iou(d, r) >= 0.5
-               for s_ in self.sessions for r in ([s_.bbox] + ([s_.last_parked_bbox] if s_.last_parked_bbox else []))):
+        if on_announced:
             return "ok"
         # cadangan (forklift terlalu kecil/pudar untuk blob): kotak kecil + oranye
        # [FIX-KONTAINER-ORANYE] Truk/kontainer oranye di kejauhan (r ~0.04-0.06) atau dekat kamera punya banyak piksel oranye,
@@ -2351,6 +2363,7 @@ class Cam1Monitor:
             return  # ditolak classifier (forklift / boks tertutup / ragu) -> TIDAK ditebak
         s.samples.append(dict(t=now, p=float(p), sz=float(max(w, h)), parked=bool(s.parked),
                              jpg=to_jpg(crop_vehicle(frame, bbox, 0.08), 640, 78)))
+        self._maybe_mark_pickup(s)
         if s.photo_arrival is None:
             s.photo_arrival = s.samples[-1]["jpg"]
         if len(s.samples) > c.max_samples:  # kompaksi: buang tiap sampel ganjil di bagian tengah
@@ -2360,6 +2373,35 @@ class Cam1Monitor:
         log.debug("[%s] sampel P=%.2f (n=%d)", s.vid, p, len(s.samples))
 
     # ---- siklus hidup sesi ----------------------------------------------------------------
+    def _cargo_has_reject(self):
+        """True bila cargo_classifier memiliki kelas penolak ('bukan_truk') agar mobil biasa tidak salah dilabeli Pickup."""
+        cached = getattr(self, "_has_reject_cls", None)
+        if cached is not None:
+            return cached
+        res = False
+        try:
+            import cargo_classifier
+            bundle = cargo_classifier._load()
+            if bundle and "model" in bundle:
+                classes = {str(x) for x in bundle["model"].classes_}
+                res = "bukan_truk" in classes
+        except Exception:
+            res = False
+        self._has_reject_cls = res
+        return res
+
+    def _maybe_mark_pickup(self, s):
+        """Tandai sesi cls=car sebagai Pickup bila baknya terkonfirmasi lolos cargo_classifier >= pickup_min_samples."""
+        c = self.cfg
+        if getattr(s, "is_pickup", False) or c.pickup_min_samples <= 0:
+            return
+        if self._vote_cls(s) != 2 or len(s.samples) < c.pickup_min_samples:
+            return
+        if not self._cargo_has_reject():
+            return
+        s.is_pickup = True
+        log.info("PICKUP %s | cls=car tapi bak terbaca %dx -> jenis=Pickup", s.vid, len(s.samples))
+
     def _new_vid(self, t):
         self.seq += 1
         return f"CAM1_{datetime.fromtimestamp(t).strftime('%Y%m%d_%H%M%S')}_{self.seq:04d}"
@@ -2490,7 +2532,7 @@ class Cam1Monitor:
                     res["confidence"] = _pd["confidence"]
                     res["review"] = True                      # arah dari orang selalu minta review sampai terbukti akurat
                     res["reason"] = (res.get("reason", "") + "; " if res.get("reason") else "") + _pd["reason"]
-                elif (res.get("status") in (None, UNSURE) and _pd["L"] == 0 and _pd["U"] <= 1
+                elif (res.get("status") in (None, UNSURE) and _pd["L"] == 0 and _pd["U"] == 1
                       and _pd["stage_drop_u"] >= 1 and s.stg_sec >= self.cfg.pc_stage_min_sec
                       and s.fk_seconds < self.cfg.fk_near_min):
                     # Satu track Unloading boleh diperkuat aksi menaruh di stage + aktivitas lama.
@@ -3623,7 +3665,7 @@ class Cam1Monitor:
     def _presence_tick(self, s, frame, now, dets=None):
         """[PRESENSI] sesi parkir yang tak terdeteksi pada frame ini: apakah area parkirnya masih tampak seperti kendaraan tadi?"""
         c = self.cfg
-        if s.ref_thumb is None or now - s.pres_t < c.presence_interval:
+        if s.ref_thumb is None or now - max(s.t_last, s.pres_t) < c.presence_interval:
             return
         s.pres_t = now
         bb = s.last_parked_bbox or s.bbox
@@ -3820,14 +3862,19 @@ class Grabber(threading.Thread):
         self.alive = True
 
     def run(self):
+        masked_url = re.sub(r"(://[^:/@\s]+:)[^@\s]+@", r"\1***@", str(self.url))
+        fail_open = 0
         while self.alive:
             cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not cap.isOpened():
-                log.warning("RTSP gagal dibuka, coba lagi 5 dtk")
+                fail_open += 1
+                if fail_open == 1 or fail_open % 12 == 0:
+                    log.warning("RTSP gagal dibuka (%s), coba lagi 5 dtk (percobaan #%d)", masked_url, fail_open)
                 time.sleep(5)
                 continue
-            log.info("RTSP tersambung")
+            fail_open = 0
+            log.info("RTSP tersambung (%s)", masked_url)
             fails = 0
             while self.alive:
                 ok, fr = cap.read()
