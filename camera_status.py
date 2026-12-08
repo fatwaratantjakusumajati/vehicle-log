@@ -66,9 +66,12 @@ STATUS_WEBHOOK = os.getenv("N8N_STATUS_WEBHOOK_URL", "").strip()
 STATUS_FILE = os.getenv("STATUS_FILE", "camera_status.json").strip()
 HTTP_PORT = int(os.getenv("STATUS_HTTP_PORT", "0") or 0)
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-    f"rtsp_transport;tcp|stimeout;{int(PROBE_TIMEOUT * 1_000_000)}"
-)
+def _apply_ffmpeg_options():
+    """Hanya dipanggil saat dijalankan sendiri. Bila dipanggil dari aw.py, opsi RTSP milik aw.py DIBIARKAN
+    (variabel ini global satu proses, menimpanya akan mengubah perilaku reconnect kamera deteksi)."""
+    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+        f"rtsp_transport;tcp|stimeout;{int(PROBE_TIMEOUT * 1_000_000)}"
+    )
 
 _STATUS = {}  # huruf kamera -> dict
 _LOCK = threading.Lock()
@@ -327,29 +330,54 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
 
-def main():
-    targets = load_targets()
-    if not targets:
-        print("!! FATAL: CAMERA_CHANNELS kosong di .env. Contoh: CAMERA_CHANNELS=102,202,302")
-        sys.exit(1)
+def _print_targets(targets):
     print(f"[STATUS] memantau {len(targets)} kamera:")
     for t in targets:
         print(f"   [{t['id'].upper()}] {t['name']} (ch{t['channel']}) -> {_mask(t['url'])}")
 
-    if "--once" in sys.argv:
-        check_all(targets)
-        return
 
-    if HTTP_PORT > 0:
-        srv = HTTPServer(("0.0.0.0", HTTP_PORT), _Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(f"[STATUS] endpoint aktif: http://<ip-server>:{HTTP_PORT}/status")
-    print(f"[STATUS] interval {INTERVAL:.0f}s. Tekan Ctrl+C untuk berhenti.")
+def run_forever(targets=None):
+    """Loop pemantauan. Dipanggil aw.py sebagai thread (atau oleh main() bila dijalankan sendiri).
+    TIDAK pernah sys.exit dan tidak melempar error ke pemanggil: kalau gagal, hanya mencetak pesan."""
     try:
+        if targets is None:
+            targets = load_targets()
+        if not targets:
+            print("[STATUS] CAMERA_CHANNELS kosong di .env -> pemantauan status kamera tidak dijalankan")
+            return
+        _print_targets(targets)
+        if HTTP_PORT > 0:
+            try:
+                srv = HTTPServer(("0.0.0.0", HTTP_PORT), _Handler)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                print(f"[STATUS] endpoint aktif: http://<ip-server>:{HTTP_PORT}/status")
+            except Exception as e:
+                print(f"[STATUS] endpoint HTTP gagal dibuka di port {HTTP_PORT}: {e}")
+        print(f"[STATUS] interval {INTERVAL:.0f}s")
         while True:
             t0 = time.time()
-            check_all(targets)
+            try:
+                check_all(targets)
+            except Exception as e:  # satu putaran gagal tidak boleh menghentikan pemantauan
+                print(f"[STATUS] error pada putaran pengecekan (dilanjutkan): {e}")
             time.sleep(max(1.0, INTERVAL - (time.time() - t0)))
+    except Exception as e:
+        print(f"[STATUS] pemantauan status kamera berhenti: {e}")
+
+
+def main():
+    """Dijalankan sendiri: python camera_status.py [--once]"""
+    _apply_ffmpeg_options()
+    targets = load_targets()
+    if not targets:
+        print("!! FATAL: CAMERA_CHANNELS kosong di .env. Contoh: CAMERA_CHANNELS=102,202,302")
+        sys.exit(1)
+    if "--once" in sys.argv:
+        _print_targets(targets)
+        check_all(targets)
+        return
+    try:
+        run_forever(targets)
     except KeyboardInterrupt:
         print("\n[STATUS] dihentikan.")
 

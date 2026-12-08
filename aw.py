@@ -5070,6 +5070,11 @@ def main():
         sys.exit(2)
 
     threading.Thread(target=_n8n_outbox_worker, daemon=True).start()
+    try:
+        import camera_status
+        threading.Thread(target=camera_status.run_forever, daemon=True).start()
+    except Exception as e:
+        print(f"[STATUS] camera_status gagal dijalankan: {e}")
 
     threads = []
     for cam_key in CAMERAS:
