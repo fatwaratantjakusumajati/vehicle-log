@@ -4409,7 +4409,7 @@ def _handle_detections_impl(config, result, scale, roi_frame, tracks, now, cam_n
 
                 if ACTIVITY_MODE:
                     status_muatan = activity_estimator.arrival_label(vehicle) or ACTIVITY_PENDING_LABEL
-elif config["cargo_detection"] and _is_cargo_class(final_cls, config):
+                elif config["cargo_detection"] and _is_cargo_class(final_cls, config):
                     _latched = vehicle.get("cargo_in_latched")
                     if _latched is not None:
                         status_muatan = _latched[0]
