@@ -224,7 +224,7 @@ def get_all_camera_status():
         }
 
 
-def _notify(t, prev, new, detail):
+def _notify(t, prev, new, detail, latency=None):
     if not STATUS_WEBHOOK:
         return
     payload = {
@@ -232,6 +232,7 @@ def _notify(t, prev, new, detail):
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "kamera_id": t["id"], "kamera_nama": t["name"], "host": t["host"], "channel": t["channel"],
         "status_sebelumnya": prev, "status_sekarang": new, "detail": detail,
+        "latency_detik": latency,
     }
     try:
         req = urllib.request.Request(
@@ -276,10 +277,10 @@ def record(t, status, detail, latency):
     mark = "OK " if status == "ONLINE" else "!! "
     print(f"[STATUS] {mark}[{t['id'].upper()}] {t['name']} (ch{t['channel']}, {t['host']}): {status}"
           f"{' - ' + detail if detail else ''}{f' ({latency}s)' if latency is not None else ''}")
-    if changed and (prev != "UNKNOWN" or new != "ONLINE"):
+    if changed:
         if prev != "UNKNOWN":
             print(f"[STATUS] *** PERUBAHAN [{t['id'].upper()}] {t['name']}: {prev} -> {new}")
-        _notify(t, prev, new, detail)
+        _notify(t, prev, new, detail, latency)
 
 
 def _check_host_group(group):
