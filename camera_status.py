@@ -34,6 +34,7 @@ import string
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse as up
 import urllib.request
 from datetime import datetime
@@ -236,10 +237,24 @@ def _notify(t, prev, new, detail, latency=None):
     }
     try:
         req = urllib.request.Request(
-            STATUS_WEBHOOK, data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
+            STATUS_WEBHOOK,
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "AristidesCameraMonitor/1.0",
+            },
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=10) as r:
             r.read()
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="ignore").strip()[:200]
+        except Exception:
+            pass
+        print(f"[STATUS] gagal kirim peringatan ke webhook: HTTP {e.code} {e.reason}" + (f" | {body}" if body else ""))
     except Exception as e:
         print(f"[STATUS] gagal kirim peringatan ke webhook: {e}")
 
