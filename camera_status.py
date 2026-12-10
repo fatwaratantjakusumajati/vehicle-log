@@ -41,7 +41,6 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import cv2
-import numpy as np
 from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -144,33 +143,6 @@ def load_targets():
 
 
 # ---------------- Pengecekan ----------------
-def _frame_corrupted(frame):
-    """Sama dengan _is_frame_corrupted di aw.py (blocky/noise)."""
-    try:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-        h, w = gray.shape[:2]
-        bs = 16
-        if h < bs * 4 or w < bs * 4:
-            return False
-        small = cv2.resize(gray, (w // bs, h // bs), interpolation=cv2.INTER_AREA).astype(np.int16)
-        dx = np.abs(np.diff(small, axis=1))
-        dy = np.abs(np.diff(small, axis=0))
-        total = dx.size + dy.size
-        if total == 0:
-            return False
-        extreme = int(np.count_nonzero(dx > 60)) + int(np.count_nonzero(dy > 60))
-        return (extreme / total) > 0.35
-    except Exception:
-        return False
-
-
-def _frame_blank(frame):
-    try:
-        return float(np.std(frame)) < 3.0
-    except Exception:
-        return False
-
-
 def tcp_reachable(host, port, timeout=3.0):
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -180,7 +152,7 @@ def tcp_reachable(host, port, timeout=3.0):
 
 
 def probe_stream(url):
-    """Return (status, detail, latency). ONLINE | NO_FRAME | CORRUPT | BLANK | OFFLINE"""
+    """Return (status, detail, latency). Hanya ONLINE | OFFLINE."""
     t0 = time.time()
     cap = None
     try:
@@ -194,11 +166,7 @@ def probe_stream(url):
                 frame = f
         lat = round(time.time() - t0, 2)
         if frame is None:
-            return "NO_FRAME", "stream terbuka tapi tidak ada frame", lat
-        if _frame_corrupted(frame):
-            return "CORRUPT", "frame rusak/blocky", lat
-        if _frame_blank(frame):
-            return "BLANK", "gambar kosong/hitam", lat
+            return "OFFLINE", "stream terbuka tapi tidak ada frame", lat
         return "ONLINE", "", lat
     except Exception as e:
         return "OFFLINE", f"error: {e}", None
@@ -303,7 +271,7 @@ def _check_host_group(group):
     host, port = group[0]["host"], group[0]["port"]
     if not tcp_reachable(host, port):
         for t in group:
-            record(t, "HOST_DOWN", f"{host}:{port} tidak terjangkau (mati/jaringan putus)", None)
+            record(t, "OFFLINE", f"{host}:{port} tidak terjangkau (mati/jaringan putus)", None)
         return
     for t in group:
         status, detail, lat = probe_stream(t["url"])
